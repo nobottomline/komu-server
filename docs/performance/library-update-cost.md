@@ -1,0 +1,122 @@
+# Library update cost and stop
+
+On an iPhone a library update could heat the phone within a minute, and Stop
+did not stop it. The embedded JVM runs interpreted (`-Xint`), so work that a
+desktop JIT hides is paid in full. This change makes Stop reach the work that
+is running and removes the quadratic part of chapter reconciliation. The app
+side (when an update may start, energy gates, the default number of parallel
+sources) is owned by the Komu app.
+
+## Stop reaches in-flight work
+
+### Source calls
+
+A stop cancels the run's coroutines. That alone did not reach a source's
+HTTP call:
+
+- **Rx bridge.** `awaitSingle()` registered `unsubscribe` on the subscription
+  that `subscribe(...)` returns. The default `HttpSource` performs
+  `Call.execute()`, the body read and the parse synchronously inside
+  `subscribe`, so the handler existed only after the work it should cancel
+  had finished. The bridge now registers cancellation on the subscriber
+  before subscribing; unsubscribing it reaches `Call.cancel()` through the
+  subscriptions the operators and `asObservable()` add to it. This is a
+  plain upstream bug fix and keeps upstream behaviour otherwise.
+- **Blocking calls made elsewhere.** Extensions also call `execute()`
+  directly in suspend overrides, or fetch a second page from inside a parser
+  (Madara's chapter AJAX, for example). Such a call has no coroutine handle.
+  `CoroutineCallCancellationInterceptor` (installed on the shared client, so
+  every client an extension derives with `newBuilder()` keeps it) binds a call
+  to the job set by `withCancellableCalls` on the calling thread; the job's
+  cancellation cancels the call. Outside `withCancellableCalls`, and on
+  OkHttp's dispatcher threads, it only proceeds. The updater runs each title
+  inside `withCancellableCalls`, so the bound job is per title and its
+  handles are released when the title ends.
+
+OkHttp's `Call.cancel()` aborts the connect, the wait for headers and the
+body read. Parsing a body already in memory (Jsoup, JSON) is not
+interruptible; it is bounded by one page. A client an extension builds from
+scratch (not from the shared client) is outside the interceptor; the Rx path
+still covers its first call.
+
+### Reconciliation and commits
+
+Chapter reconciliation checks for cancellation once per chapter, before the
+commit. The database writes of a title (the manga row, the chapter list and
+the auto-download enqueue that depends on it) run under `NonCancellable`:
+both can rename download folders before their rows commit, and a cancellation
+landing between the rename and the commit used to roll the rows back while
+the folders stayed renamed. A stop therefore waits for at most one commit per
+running title.
+
+### Run state and the stop contract
+
+`POST /api/v1/update/reset` accepts an optional `runId` form parameter and
+returns `{runId, runState}` of the current run after the stop.
+
+- Without `runId` it stops whatever runs (upstream behaviour, and the GraphQL
+  `updateStop` mutation).
+- With `runId` it stops only that run, and only while it is active. A stop
+  for a replaced run, or for one that already ended, changes nothing and
+  reports the current run, so a late Stop from an earlier screen never
+  cancels a newer run.
+
+An active run becomes `CANCELLING` under the run lock: no job starts after
+this and every queued and running job is cancelled. The status published at
+once carries `CANCELLING`, `running: true` and the titles as they were at the
+stop. `CANCELLED` is published when every coroutine the stop cancelled (the
+start coroutine and every source worker) has completed. `CANCELLED` therefore
+means no work of the run is left; `CANCELLING` means the stop was accepted.
+If a newer run starts before the drain ends, the stopped run publishes
+nothing more, as before.
+
+Clients that predate `CANCELLING` decode it as an unknown, non-terminal state
+and keep waiting for `CANCELLED`, which arrives once the workers exit.
+
+Rejected: publishing `CANCELLED` at once and adding a separate "drained"
+flag. It would keep a terminal state that does not mean the work stopped,
+and every client would have to learn the flag to get the truth. A
+non-terminal `CANCELLING` keeps the terminal state honest and stays
+compatible.
+
+## Reconciliation cost
+
+`updateChapterListDatabase` searched the stored chapters linearly by url for
+every fetched chapter and again by id for every updated chapter: two
+`O(F × D)` passes per title, about a million comparisons for two lists of a
+thousand chapters, on every update even when nothing changed. Every matched
+row was then rewritten.
+
+- `planChapterList` indexes the stored chapters by url once (`putIfAbsent`
+  in stored order, which is the first-match rule of the old `find` for
+  duplicate urls) and carries the matched stored chapter with each update,
+  so the lookup by id is gone. Equivalence with the old search is tested on
+  lists of up to two thousand chapters with duplicate urls, renumbering,
+  removals and missing upload dates; the url reads per fetched chapter are
+  counted and bounded by a constant.
+- Only rows whose written columns change are updated
+  (`ChapterListColumns`). The download-folder check still runs for every
+  downloaded chapter, as before. `chaptersLastFetchedAt` is still written on
+  every successful fetch: it records the fetch, not a change. The sync
+  triggers stamp `last_modified_at` and `version` only when their watched
+  columns change, which this update never writes, so skipping identical rows
+  changes no observable value.
+
+## Parallel sources
+
+The number of sources updated in parallel stays the existing
+`server.maxSourcesInParallel` setting (default 6, range 1–20, shared with the
+downloader). The Komu app writes it into `server.conf` before the JVM starts,
+so the iOS default belongs to the app; the desktop default is unchanged.
+Follow-up: a separate update limit, so a lower update limit does not also
+slow downloads.
+
+## Follow-ups
+
+- **Compact status frames.** Every status frame still serializes the whole
+  run (`mangaStatusMap` with every title) about once a second. The `updates`
+  delta flow already exists for the GraphQL subscription; the REST/WebSocket
+  status could carry the changed titles and counters instead, with a full
+  snapshot on connect. It changes the app's decoding contract, so it is left
+  for a coordinated app and server change.
+- **Native HTTP transport.** See `native-http-transport-evaluation.md`.
