@@ -8,6 +8,7 @@ package suwayomi.tachidesk.manga.impl
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 import eu.kanade.tachiyomi.source.model.SChapter
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import org.jetbrains.exposed.v1.core.Column
 import suwayomi.tachidesk.manga.model.dataclass.ChapterDataClass
@@ -100,9 +101,9 @@ internal fun planChapterList(
 /**
  * Komu: the columns a chapter list update writes to a stored chapter, as the
  * database stores them (a name or scanlator longer than its column is
- * truncated). Equal values mean the update would rewrite the row unchanged,
- * so it is skipped. Data class equality compares floats by bits, the
- * strictest reading.
+ * truncated; `memo` as its JSON text, key order included). Equal values mean
+ * the update would rewrite the row unchanged, so it is skipped. Data class
+ * equality compares floats by bits, the strictest reading.
  */
 internal data class ChapterListColumns(
     val name: String,
@@ -111,11 +112,14 @@ internal data class ChapterListColumns(
     val scanlator: String?,
     val sourceOrder: Int,
     val realUrl: String?,
-    val memo: JsonObject,
+    val memo: String,
     val downloaded: Boolean,
     val pageCount: Int,
 ) {
     companion object {
+        /** The JSON text the memo column stores. */
+        private fun memoText(memo: JsonObject): String = if (memo.isEmpty()) "{}" else Json.encodeToString(memo)
+
         private fun stored(
             column: Column<*>,
             value: String,
@@ -130,7 +134,7 @@ internal data class ChapterListColumns(
                 scanlator = chapter.scanlator,
                 sourceOrder = chapter.index,
                 realUrl = chapter.realUrl,
-                memo = chapter.memo,
+                memo = memoText(chapter.memo),
                 downloaded = chapter.downloaded,
                 pageCount = chapter.pageCount,
             )
@@ -147,7 +151,7 @@ internal data class ChapterListColumns(
             scanlator = fetched.scanlator?.let { stored(ChapterTable.scanlator, it) },
             sourceOrder = fetched.index,
             realUrl = fetched.realUrl,
-            memo = fetched.memo,
+            memo = memoText(fetched.memo),
             downloaded = stored.downloaded && downloadPreserved,
             pageCount = if (stored.downloaded && !downloadPreserved) -1 else stored.pageCount,
         )

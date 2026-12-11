@@ -1,5 +1,7 @@
 package eu.kanade.tachiyomi.network
 
+import eu.kanade.tachiyomi.network.interceptor.bindBody
+import eu.kanade.tachiyomi.network.interceptor.currentCallOwner
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.json.Json
@@ -78,6 +80,9 @@ fun Call.asObservableSuccess(): Observable<Response> {
 // Based on https://github.com/square/okhttp/blob/master/okhttp-coroutines/src/main/kotlin/okhttp3/coroutines/ExecuteAsync.kt
 // and https://github.com/gildor/kotlin-coroutines-okhttp
 private suspend fun Call.await(callStack: Array<StackTraceElement>): Response {
+    // Komu: the owner of blocking calls on this (the caller's) thread; the
+    // body read after the response arrives stays cancellable with it.
+    val owner = currentCallOwner()
     return suspendCancellableCoroutine { continuation ->
         continuation.invokeOnCancellation {
             try {
@@ -102,7 +107,7 @@ private suspend fun Call.await(callStack: Array<StackTraceElement>): Response {
                     call: Call,
                     response: Response,
                 ) {
-                    continuation.resume(response) { _, value, _ ->
+                    continuation.resume(owner?.bindBody(call, response) ?: response) { _, value, _ ->
                         value.close()
                     }
                 }

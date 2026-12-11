@@ -302,12 +302,12 @@ object Chapter {
                     plan.toUpdate.mapNotNull { (fetched, stored) ->
                         val downloadPreserved = !stored.downloaded || updateChapterDownloadDir(stored, fetched)
                         val columns = ChapterListColumns.updated(fetched, stored, downloadPreserved)
-                        if (columns == ChapterListColumns.stored(stored)) null else stored.id to columns
+                        if (columns == ChapterListColumns.stored(stored)) null else Triple(stored.id, columns, fetched.memo)
                     }
                 if (rowsToUpdate.isNotEmpty()) {
                     BatchUpdateStatement(ChapterTable)
                         .apply {
-                            rowsToUpdate.forEach { (id, columns) ->
+                            rowsToUpdate.forEach { (id, columns, memo) ->
                                 addBatch(EntityID(id, ChapterTable))
 
                                 this[ChapterTable.name] = columns.name
@@ -316,7 +316,7 @@ object Chapter {
                                 this[ChapterTable.scanlator] = columns.scanlator
                                 this[ChapterTable.sourceOrder] = columns.sourceOrder
                                 this[ChapterTable.realUrl] = columns.realUrl
-                                this[ChapterTable.memo] = columns.memo
+                                this[ChapterTable.memo] = memo
                                 this[ChapterTable.isDownloaded] = columns.downloaded
                                 this[ChapterTable.pageCount] = columns.pageCount
                             }

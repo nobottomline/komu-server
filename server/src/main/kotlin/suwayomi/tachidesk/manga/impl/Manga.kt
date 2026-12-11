@@ -196,8 +196,8 @@ object Manga {
      * Komu: the write runs to its end once started. A cancellation that
      * arrives meanwhile (a stopped library update) takes effect after it, so
      * a download folder renamed for a new title is never left behind by a
-     * rolled-back row. Extension code (`getMangaUrl`) runs before it, and a
-     * cancellation that came first skips the write.
+     * rolled-back row. Extension code (`getMangaUrl`, the source's name)
+     * runs before it, and a cancellation that came first skips the write.
      */
     suspend fun updateMangaDatabase(
         mangaEntry: ResultRow,
@@ -228,14 +228,15 @@ object Manga {
                     },
                 )
             }.getOrNull()
+        val sourceName = source.toString()
         currentCoroutineContext().ensureActive()
-        withContext(NonCancellable) { writeMangaDatabase(mangaEntry, source, sManga, remoteTitle, realUrl) }
+        withContext(NonCancellable) { writeMangaDatabase(mangaEntry, sourceName, sManga, remoteTitle, realUrl) }
         return sManga
     }
 
     private suspend fun writeMangaDatabase(
         mangaEntry: ResultRow,
-        source: Source,
+        sourceName: String,
         sManga: SManga,
         remoteTitle: String,
         realUrl: String?,
@@ -247,7 +248,7 @@ object Manga {
             val hasChangedTitle = remoteTitle.isNotEmpty() && remoteTitle != currentTitle
             val canUpdateTitle =
                 hasChangedTitle &&
-                    updateMangaDownloadDir(mangaId, currentTitle, source.toString(), remoteTitle)
+                    updateMangaDownloadDir(mangaId, currentTitle, sourceName, remoteTitle)
 
             MangaTable.update({ MangaTable.id eq mangaEntry[MangaTable.id] }) {
                 if (canUpdateTitle) {

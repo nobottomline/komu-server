@@ -1,6 +1,7 @@
 package suwayomi.tachidesk.manga.impl.update
 
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.network.interceptor.CoroutineCallCancellationInterceptor
 import eu.kanade.tachiyomi.network.interceptor.withCancellableCalls
 import eu.kanade.tachiyomi.source.model.SManga
@@ -105,6 +106,29 @@ class SourceCallCancellationTest {
         update.cancel()
 
         assertNotNull(update.joinWithin(3_000), "the update ends within the bound")
+        server.awaitClosedByClient(1, 3_000)
+    }
+
+    @Test
+    fun `cancellation reaches a body read after an asynchronous call`() {
+        // A suspend source: `awaitSuccess()` (enqueued on OkHttp's threads), then a blocking body read.
+        val client = client(cancellable = true)
+        val reading = java.util.concurrent.CountDownLatch(1)
+        val update =
+            scope.launch {
+                withCancellableCalls {
+                    val response = client.newCall(GET(server.baseUrl + "/stall-body")).awaitSuccess()
+                    reading.countDown()
+                    response.body.string()
+                }
+            }
+        server.awaitServed(1)
+        reading.await()
+        Thread.sleep(100)
+
+        update.cancel()
+
+        assertNotNull(update.joinWithin(3_000), "the read ends within the bound")
         server.awaitClosedByClient(1, 3_000)
     }
 

@@ -202,6 +202,13 @@ class ChapterListReconciliationTest {
         val lost = ChapterListColumns.updated(chapter, chapter, downloadPreserved = false)
         assertEquals(false, lost.downloaded)
         assertEquals(-1, lost.pageCount)
+        val ab = JsonObject(mapOf("a" to JsonPrimitive(1), "b" to JsonPrimitive(2)))
+        val ba = JsonObject(mapOf("b" to JsonPrimitive(2), "a" to JsonPrimitive(1)))
+        assertTrue(
+            ChapterListColumns.updated(chapter.copy(memo = ba), chapter.copy(memo = ab), true) !=
+                ChapterListColumns.stored(chapter.copy(memo = ab)),
+            "a memo is compared as the text the column stores",
+        )
         assertTrue(
             ChapterListColumns.updated(chapter.copy(chapterNumber = -0f), chapter.copy(chapterNumber = 0f), true) !=
                 ChapterListColumns.stored(chapter.copy(chapterNumber = 0f)),

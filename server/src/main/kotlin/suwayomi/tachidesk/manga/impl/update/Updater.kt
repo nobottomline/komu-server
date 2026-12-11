@@ -106,6 +106,7 @@ class Updater : IUpdater {
     // them, so a subscriber's backpressure stays with the forwarder and no
     // title's latest state is lost or reordered.
     private var pendingUpdates: UpdateUpdates? = null
+    private var pendingUpdatesRunId: String? = null
     private val updatesPending = Channel<Unit>(Channel.CONFLATED)
 
     init {
@@ -249,10 +250,20 @@ class Updater : IUpdater {
         currentUpdateTaskId = HAScheduler.schedule(::autoUpdateTask, updateInterval, timeToNextExecution, "global-update")
     }
 
-    // A stopping run's workers are still running until they exit.
-    private fun isRunning(): Boolean =
-        synchronized(runLock) { runState == UpdateRunState.CANCELLING } ||
-            tracker.values.toList().any { job -> job.status == JobStatus.PENDING || job.status == JobStatus.RUNNING }
+    /**
+     * Komu: whether update work runs, for every API alike: a stopping run
+     * (CANCELLING) until its workers exit, and every pending or running job
+     * that may still run. The titles of a stopped run stay listed as they
+     * were at the stop, but no longer run.
+     */
+    private fun isRunningLocked(): Boolean =
+        runState == UpdateRunState.CANCELLING ||
+            tracker.values.any { job ->
+                (job.status == JobStatus.PENDING || job.status == JobStatus.RUNNING) &&
+                    (job.runId == null || (job.runId == runId && (runState == UpdateRunState.QUEUED || runState == UpdateRunState.RUNNING)))
+            }
+
+    private fun isRunning(): Boolean = synchronized(runLock) { isRunningLocked() }
 
     /** Moves run [id] to [to] when it is the current run in one of [from]. */
     private fun transitionRun(
@@ -340,68 +351,43 @@ class Updater : IUpdater {
     }
 
     /** Everything one status says, captured together under the run lock. */
-    private data class StatusSnapshot(
+    private class StatusSnapshot(
         val runId: String?,
         val runState: UpdateRunState?,
         val jobs: List<UpdateJob>,
         val categories: Map<CategoryUpdateStatus, List<CategoryDataClass>>,
         val skipped: List<MangaDataClass>,
-        /** A stopped run's titles as they were at the stop: their job states no longer run. */
-        val stopped: Boolean = false,
     )
 
-    // The status a stop captured: the stopped run's titles as they were.
-    // The queue the stop cleared no longer holds them, so every status of
-    // that run (CANCELLING, then CANCELLED) repeats it until a newer run
-    // or queue replaces it.
-    private var stoppedSnapshot: StatusSnapshot? = null
+    private fun captureLocked() =
+        StatusSnapshot(runId, runState, tracker.values.toList(), updateStatusCategories, updateStatusSkippedMangas)
 
-    private fun captureLocked(): StatusSnapshot {
-        val stopped = stoppedSnapshot
-        if (stopped != null && stopped.runId == runId &&
-            (runState == UpdateRunState.CANCELLING || runState == UpdateRunState.CANCELLED)
-        ) {
-            return stopped.copy(runState = runState, stopped = true)
-        }
-        return StatusSnapshot(runId, runState, tracker.values.toList(), updateStatusCategories, updateStatusSkippedMangas)
-    }
-
-    /** Test seam: suspends the publication of a captured (stop) status. */
+    /** Test seam: suspends a stop's publications. */
     internal var beforeCapturedPublish: (suspend () -> Unit)? = null
 
     /**
-     * Publishes the next emission: the status as it is now, or [captured]
-     * (a stop's status) only while its run is still the current one, so a
-     * late publication never puts one run's titles under another run.
+     * Publishes the next emission: the status as it is at this moment. When
+     * [precondition] is given it runs first, under the same lock, and the
+     * publication is skipped unless it holds (a stop publishes only while
+     * its run is current, and moves it to CANCELLED right there). No
+     * publication carries a status taken earlier, so a late one can never
+     * move a run back.
      *
      * The check, the snapshot, the sequence and the emission happen under
-     * the publication mutex and the run lock together, so no run starts or
-     * stops between them. The status flow is buffered (`tryEmit`) and the
-     * deltas go through the forwarder, so the order holds and no
-     * subscriber holds up a publication.
+     * the publication mutex and the run lock together. The status flow is
+     * buffered (`tryEmit`) and the deltas go through the forwarder, so the
+     * order holds and no subscriber holds up a publication.
      */
     private suspend fun publish(
         isRunning: Boolean?,
-        captured: StatusSnapshot? = null,
+        precondition: (() -> Boolean)? = null,
     ) {
-        if (captured != null) beforeCapturedPublish?.invoke()
         publishMutex.withLock {
-            val updates =
+            val (snapshotRunId, updates) =
                 synchronized(runLock) {
-                    val snapshot =
-                        if (captured != null) {
-                            if (runId != captured.runId) return
-                            captured
-                        } else {
-                            captureLocked()
-                        }
-                    // A stopped run runs while its workers are still exiting (CANCELLING).
-                    val running =
-                        if (snapshot.stopped) {
-                            snapshot.runState == UpdateRunState.CANCELLING
-                        } else {
-                            isRunning ?: snapshot.jobs.any { it.status == JobStatus.PENDING || it.status == JobStatus.RUNNING }
-                        }
+                    if (precondition != null && !precondition()) return
+                    val snapshot = captureLocked()
+                    val running = snapshot.runState == UpdateRunState.CANCELLING || (isRunning ?: isRunningLocked())
                     val status =
                         UpdateStatus(snapshot.categories, snapshot.jobs, snapshot.skipped, running).copy(
                             runId = snapshot.runId,
@@ -419,9 +405,12 @@ class Updater : IUpdater {
                         }
                     _status.update { status }
                     statusFlow.tryEmit(status)
-                    updates
+                    snapshot.runId to updates
                 }
-            pendingUpdates = pendingUpdates?.then(updates) ?: updates
+            // Deltas waiting for a slow subscriber are never merged across runs.
+            pendingUpdates =
+                pendingUpdates?.takeIf { pendingUpdatesRunId == snapshotRunId }?.then(updates) ?: updates
+            pendingUpdatesRunId = snapshotRunId
         }
         updatesPending.trySend(Unit)
     }
@@ -546,7 +535,6 @@ class Updater : IUpdater {
             startJob?.cancel()
             runId = id
             runState = UpdateRunState.QUEUED
-            stoppedSnapshot = null
             startJob =
                 startScope.launch {
                     try {
@@ -682,8 +670,6 @@ class Updater : IUpdater {
     }
 
     override fun addMangasToQueue(mangas: List<MangaDataClass>) {
-        // Komu: the status shows this queue, not a stopped run's titles.
-        synchronized(runLock) { stoppedSnapshot = null }
         // create all manga update jobs before adding them to the queue so that the client is able to calculate the
         // progress properly right form the start
         mangas.forEach { tracker[it.id] = UpdateJob(it) }
@@ -709,13 +695,14 @@ class Updater : IUpdater {
      * run is current (a stale stop changes nothing), and returns the run
      * and state it leaves.
      *
-     * Under the run lock, an active run becomes CANCELLING, its last status
-     * (its id, the titles checked so far and the rest still pending) is
-     * captured, and the queue is cleared: no job starts after this, and the
-     * running ones are cancelled together with their HTTP calls. That status
-     * is published at once as CANCELLING, and again as CANCELLED once every
-     * cancelled coroutine (the start and every source worker) has exited, so
-     * CANCELLED means no work of the run is left.
+     * Under the run lock, an active run becomes CANCELLING and its queue is
+     * cancelled: no job starts after this, the running ones are cancelled
+     * together with their HTTP calls, and the run's titles stay listed as
+     * they were. CANCELLING is published at once, and CANCELLED once every
+     * cancelled coroutine (the start and every source worker) has exited,
+     * so CANCELLED means no work of the run is left. A stop while a run is
+     * still CANCELLING changes nothing for it; a stop without a run clears
+     * the queue, as upstream's reset does.
      */
     override fun stopLibraryUpdate(runId: String?): LibraryUpdateStopped {
         val stop =
@@ -730,40 +717,56 @@ class Updater : IUpdater {
                 // The start coroutine stops too: nothing is queued after this.
                 startJob?.cancel()
                 startJob = null
-                if (active) {
-                    runState = UpdateRunState.CANCELLING
-                    stoppedSnapshot = captureLocked()
+                when {
+                    active -> {
+                        runState = UpdateRunState.CANCELLING
+                        cancelQueueLocked()
+                    }
+
+                    // Still stopping: its titles stay; only work queued outside it goes.
+                    runState == UpdateRunState.CANCELLING -> cancelQueueLocked()
+
+                    else -> clearQueue()
                 }
-                clearQueue()
-                Stop(captureLocked(), active, work, LibraryUpdateStopped(current, runState))
+                Stop(current, active, work, LibraryUpdateStopped(current, runState))
             }
         // Outside `scope`: a start right after the stop clears `scope`, and
         // the stop's statuses must still be published (while it is current).
         notifyFlowScope.launch {
-            publish(isRunning = null, captured = stop.snapshot)
+            beforeCapturedPublish?.invoke()
+            publish(isRunning = null) { this@Updater.runId == stop.runId }
             if (!stop.active) return@launch
             stop.work.joinAll()
-            val cancelled =
-                synchronized(runLock) {
-                    if (this@Updater.runId != stop.snapshot.runId || runState != UpdateRunState.CANCELLING) return@launch
-                    runState = UpdateRunState.CANCELLED
-                    captureLocked()
-                }
-            publish(isRunning = false, captured = cancelled)
+            publish(isRunning = null) {
+                val current = this@Updater.runId == stop.runId && runState == UpdateRunState.CANCELLING
+                if (current) runState = UpdateRunState.CANCELLED
+                current
+            }
         }
         return stop.result
     }
 
     private class Stop(
-        val snapshot: StatusSnapshot,
+        val runId: String?,
         val active: Boolean,
         val work: List<Job>,
         val result: LibraryUpdateStopped,
     )
 
+    /**
+     * Cancels the queued and running jobs (and the jobs queued outside the
+     * run, which a stop drops), keeping the run's titles and deltas.
+     */
+    private fun cancelQueueLocked() {
+        scope.coroutineContext.cancelChildren()
+        updateChannels.forEach { (_, channel) -> channel.cancel() }
+        updateChannels.clear()
+        tracker.values.removeIf { it.runId == null }
+    }
+
     /** Cancels the queued and running jobs and clears the run's state. */
     private fun clearQueue() {
-        scope.coroutineContext.cancelChildren()
+        cancelQueueLocked()
 
         tracker.clear()
         synchronized(deltaLock) {
@@ -772,8 +775,5 @@ class Updater : IUpdater {
         }
         this.updateStatusCategories = emptyMap()
         this.updateStatusSkippedMangas = emptyList()
-
-        updateChannels.forEach { (_, channel) -> channel.cancel() }
-        updateChannels.clear()
     }
 }

@@ -4,6 +4,7 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.online.HttpSource
+import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -149,6 +150,9 @@ class StallingSource(
     override val supportsLatest = false
     override val client: OkHttpClient get() = clientOverride ?: super.client
     val parsing = AtomicInteger()
+
+    // No container needed: the default builder asks NetworkHelper for a user agent.
+    override fun headersBuilder(): Headers.Builder = Headers.Builder()
 
     override fun mangaDetailsRequest(manga: SManga): Request = GET(baseUrl + path, headers)
 

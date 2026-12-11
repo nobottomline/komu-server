@@ -7,6 +7,7 @@ import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.Interceptor
 import okhttp3.MediaType
 import okhttp3.Response
@@ -15,6 +16,7 @@ import okio.Buffer
 import okio.BufferedSource
 import okio.ForwardingSource
 import okio.buffer
+import java.io.IOException
 
 /**
  * Komu: the job that owns the blocking calls made on the current thread, set
@@ -33,23 +35,16 @@ private val callOwner = ThreadLocal<Job?>()
  * read, 2 min per call). Inside [withCancellableCalls], every call made on
  * the owning coroutine's threads is cancelled with its job, which aborts the
  * connect, the headers and the body read alike. The binding ends when the
- * call fails or its body is closed or read to the end.
+ * call fails or its body is closed, read to the end or fails to read.
+ * (`Call.await()` binds the body it hands back to the same owner.)
  *
  * Without an owner (every caller outside [withCancellableCalls], and OkHttp's
  * own dispatcher threads) the interceptor only proceeds.
  */
 class CoroutineCallCancellationInterceptor : Interceptor {
-    @OptIn(InternalCoroutinesApi::class)
     override fun intercept(chain: Interceptor.Chain): Response {
         val owner = callOwner.get() ?: return chain.proceed(chain.request())
-        val call = chain.call()
-        // `onCancelling`: at once, not when the owner's children are done.
-        // `invokeImmediately`: an owner already cancelling cancels the call
-        // before it starts. A normal completion (null cause) cancels nothing.
-        val binding =
-            owner.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
-                if (cause != null) call.cancel()
-            }
+        val binding = owner.bind(chain.call())
         val response =
             try {
                 chain.proceed(chain.request())
@@ -57,11 +52,34 @@ class CoroutineCallCancellationInterceptor : Interceptor {
                 binding.dispose()
                 throw e
             }
-        return response.newBuilder().body(BindingReleasingBody(response.body, binding)).build()
+        return response.releasing(binding)
     }
 }
 
-/** A response body that releases [binding] once it is closed or read to the end. */
+/** Komu: the owner of the blocking calls made on the current thread, if any. */
+internal fun currentCallOwner(): Job? = callOwner.get()
+
+/** Komu: [response] with its body bound to this owner (see [CoroutineCallCancellationInterceptor]). */
+internal fun Job.bindBody(
+    call: Call,
+    response: Response,
+): Response = response.releasing(bind(call))
+
+/**
+ * Cancels [call] when this job is cancelled: at once (`onCancelling`, not
+ * when its children are done), and before the call starts if the job is
+ * already cancelling (`invokeImmediately`). A normal completion (null
+ * cause) cancels nothing.
+ */
+@OptIn(InternalCoroutinesApi::class)
+private fun Job.bind(call: Call): DisposableHandle =
+    invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
+        if (cause != null) call.cancel()
+    }
+
+private fun Response.releasing(binding: DisposableHandle): Response = newBuilder().body(BindingReleasingBody(body, binding)).build()
+
+/** A response body that releases [binding] once it is closed, read to the end or fails to read. */
 private class BindingReleasingBody(
     private val delegate: ResponseBody,
     private val binding: DisposableHandle,
@@ -71,7 +89,17 @@ private class BindingReleasingBody(
             override fun read(
                 sink: Buffer,
                 byteCount: Long,
-            ): Long = super.read(sink, byteCount).also { if (it == -1L) binding.dispose() }
+            ): Long {
+                val read =
+                    try {
+                        super.read(sink, byteCount)
+                    } catch (e: IOException) {
+                        binding.dispose()
+                        throw e
+                    }
+                if (read == -1L) binding.dispose()
+                return read
+            }
 
             override fun close() {
                 binding.dispose()

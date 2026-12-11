@@ -32,7 +32,9 @@ HTTP call:
   OkHttp's dispatcher threads, it only proceeds. The updater runs each title
   inside `withCancellableCalls`, so the bound job is per title. A binding
   cancels only on cancellation and ends when its call fails or the body
-  is closed or read to the end (at the latest when the title ends).
+  is closed, read to the end or fails to read (at the latest when the title
+  ends). `Call.await()` binds the body it returns to the same owner, so a
+  suspend source that reads the body after `awaitSuccess()` is covered too.
 
 OkHttp's `Call.cancel()` aborts the connect, the wait for headers and the
 body read. Parsing a body already in memory (Jsoup, JSON) is not
@@ -65,12 +67,19 @@ returns `{runId, runState}` of the current run after the stop.
 An active run becomes `CANCELLING` under the run lock: no job starts after
 this and every queued and running job is cancelled. The status published at
 once carries `CANCELLING`, `running: true` and the titles as they were at the
-stop. Every later status of that run (`CANCELLING`, then `CANCELLED` with
-`running: false`) repeats those titles until a newer run or queue replaces
-them; GraphQL's running state agrees. Publication checks the run, takes the
-snapshot and emits under the run lock, and a job records its status only
-together with its ownership check, so no stale status of a stopped run is
-published after it. `CANCELLED` is published when every coroutine the stop cancelled (the
+stop: a stop no longer clears the run's titles, it only cancels its work,
+so every later status of that run (`CANCELLING`, then `CANCELLED` with
+`running: false`) and GraphQL's status and counters list them. "Running"
+is one rule for every API: a run that is `CANCELLING`, or a pending or
+running job that may still run (queued outside a run, or owned by a run
+that is queued or running). A publication takes the status at that moment
+under the run lock, behind a precondition checked there (the stop's run is
+still current; for `CANCELLED`, the transition itself), so a late
+publication can never move a run back. A job records its status only
+together with its ownership check, and deltas waiting for a slow GraphQL
+subscriber are never merged across runs. A second stop while the run is
+still `CANCELLING` (GraphQL's `updateStop` has no run id) changes nothing
+for it; a stop without a run clears the queue, as upstream's reset does. `CANCELLED` is published when every coroutine the stop cancelled (the
 start coroutine and every source worker) has completed. `CANCELLED` therefore
 means no work of the run is left; `CANCELLING` means the stop was accepted.
 If a newer run starts before the drain ends, the stopped run publishes
@@ -123,6 +132,10 @@ slow downloads.
   iOS) a stop cancels the source call but not the solver request
   (`CloudflareInterceptor`'s `runBlocking` and shared `future.get()`), so
   the run stays `CANCELLING` until the solver answers or times out.
+- **Chapter download folders.** The chapter commit still resolves the
+  manga's download folder (title and source name) inside its protected
+  section when a downloaded chapter is renamed. The source was just used
+  and is cached, so this does not load extension code in practice.
 
 - **Compact status frames.** Every status frame still serializes the whole
   run (`mangaStatusMap` with every title) about once a second. The `updates`
