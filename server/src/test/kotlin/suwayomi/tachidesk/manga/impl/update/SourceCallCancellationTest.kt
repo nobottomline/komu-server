@@ -6,6 +6,7 @@ import eu.kanade.tachiyomi.network.interceptor.CoroutineCallCancellationIntercep
 import eu.kanade.tachiyomi.network.interceptor.withCancellableCalls
 import eu.kanade.tachiyomi.network.interceptor.withoutCallOwner
 import eu.kanade.tachiyomi.source.model.SManga
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,7 +36,9 @@ import kotlin.test.assertTrue
  * cancelled outlives the bound these tests wait.
  */
 class SourceCallCancellationTest {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // A cancelled source call fails its coroutine with the call's IOException
+    // (the updater turns that into the cancellation); these tests expect it.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
     private val server = StallingHttpServer()
 
     @AfterEach
