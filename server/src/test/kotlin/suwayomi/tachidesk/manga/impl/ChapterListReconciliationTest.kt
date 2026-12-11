@@ -209,10 +209,10 @@ class ChapterListReconciliationTest {
                 ChapterListColumns.stored(chapter.copy(memo = ab)),
             "a memo is compared as the text the column stores",
         )
-        assertTrue(
-            ChapterListColumns.updated(chapter.copy(chapterNumber = -0f), chapter.copy(chapterNumber = 0f), true) !=
-                ChapterListColumns.stored(chapter.copy(chapterNumber = 0f)),
-            "floats compare by bits",
+        assertEquals(
+            ChapterListColumns.stored(chapter.copy(chapterNumber = 0f)),
+            ChapterListColumns.updated(chapter.copy(chapterNumber = -0f), chapter.copy(chapterNumber = 0f), true),
+            "-0.0 is compared as the 0.0 H2 keeps",
         )
     }
 }

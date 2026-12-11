@@ -14,6 +14,7 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.awaitSuccess
+import eu.kanade.tachiyomi.network.interceptor.withoutCallOwner
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.local.LocalSource
 import eu.kanade.tachiyomi.source.model.SChapter
@@ -232,7 +233,7 @@ object Manga {
         val hasChangedTitle = remoteTitle.isNotEmpty() && remoteTitle != currentTitle
         val sourceName = if (hasChangedTitle) source.toString() else ""
         currentCoroutineContext().ensureActive()
-        withContext(NonCancellable) { writeMangaDatabase(mangaEntry, sourceName, sManga, remoteTitle, realUrl) }
+        withContext(NonCancellable + withoutCallOwner()) { writeMangaDatabase(mangaEntry, sourceName, sManga, remoteTitle, realUrl) }
         return sManga
     }
 

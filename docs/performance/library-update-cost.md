@@ -37,7 +37,8 @@ HTTP call:
   suspend source that reads the body after `awaitSuccess()` is covered too.
 
 OkHttp's `Call.cancel()` aborts the connect, the wait for headers and the
-body read. Parsing a body already in memory (Jsoup, JSON) is not
+body read. A protected section (below) runs without a call owner, so a call
+made there (extension code reached from it) is not cancelled half-way. Parsing a body already in memory (Jsoup, JSON) is not
 interruptible; it is bounded by one page. A client an extension builds from
 scratch (not from the shared client) is outside the interceptor; the Rx path
 still covers its first call.
@@ -49,7 +50,9 @@ commit. The database writes of a title (the manga row, the chapter list and
 the auto-download enqueue that depends on it) run under `NonCancellable`:
 both can rename download folders before their rows commit, and a cancellation
 landing between the rename and the commit used to roll the rows back while
-the folders stayed renamed. A stop therefore waits for at most one commit per
+the folders stayed renamed. Extension code they need (the manga's URL, the
+source's name for a download folder) runs before them, and only when a
+folder may actually move. A stop therefore waits for at most one commit per
 running title.
 
 ### Run state and the stop contract
@@ -92,6 +95,14 @@ The status model behind it:
   A job records its status delta only together with its ownership check,
   and deltas waiting for a slow GraphQL subscriber are never merged across
   runs.
+- **Ownership.** A stop, or a start that clears the queue, begins a new
+  queue generation. Each source worker belongs to the generation its
+  channel was created in and owns no job after it, so a worker that ends
+  late (a result, a forced status, or a failure that escapes its job and
+  fails the worker's flow) changes nothing. The stop changes state and
+  takes the workers off under the run lock, and cancels them after it, so a
+  cancellation handler (an extension's call event listener) cannot hold
+  the updater's lock.
 
 Clients that predate `CANCELLING` decode it as an unknown, non-terminal state
 and keep waiting for `CANCELLED`, which arrives once the workers exit.

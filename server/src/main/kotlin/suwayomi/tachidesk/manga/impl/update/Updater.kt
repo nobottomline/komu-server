@@ -12,7 +12,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -426,52 +425,79 @@ class Updater : IUpdater {
             initial = next.initial ?: initial,
         )
 
-    /** The job may change the tracker: it belongs to the running run (or to no run). */
-    private fun ownsLocked(job: UpdateJob): Boolean = job.runId == null || (job.runId == runId && runState == UpdateRunState.RUNNING)
+    // Komu: the queue's generation. A stop, or a start that clears the queue,
+    // begins a new one; a worker belongs to the generation its channel was
+    // created in and owns nothing after that (guarded by `runLock`).
+    private var queueGeneration = 0L
 
-    private fun getOrCreateUpdateChannelFor(source: String): Channel<UpdateJob> =
+    /**
+     * The job may change the tracker: its worker's queue is the current one,
+     * and the job belongs to the running run (or to no run).
+     */
+    private fun ownsLocked(
+        job: UpdateJob,
+        generation: Long,
+    ): Boolean =
+        generation == queueGeneration &&
+            (job.runId == null || (job.runId == runId && runState == UpdateRunState.RUNNING))
+
+    /** Called under `runLock`: the channel belongs to the current generation. */
+    private fun getOrCreateUpdateChannelForLocked(source: String): Channel<UpdateJob> =
         updateChannels.getOrPut(source) {
             logger.debug { "getOrCreateUpdateChannelFor: created channel for $source - channels: ${updateChannels.size + 1}" }
-            createUpdateChannel(source)
+            createUpdateChannel(source, queueGeneration)
         }
 
-    private fun createUpdateChannel(source: String): Channel<UpdateJob> {
+    private fun createUpdateChannel(
+        source: String,
+        generation: Long,
+    ): Channel<UpdateJob> {
         val channel = Channel<UpdateJob>(Channel.UNLIMITED)
         channel
             .consumeAsFlow()
             .onEach { job ->
                 semaphore.withPermit {
-                    process(job)
+                    process(job, generation)
                 }
             }.catch {
                 logger.error(it) { "Error during updates (source: $source)" }
-                handleChannelUpdateFailure(source)
+                handleChannelUpdateFailure(source, generation)
             }.onCompletion { updateChannels.remove(source, channel) }
             .launchIn(scope)
         return channel
     }
 
-    private suspend fun handleChannelUpdateFailure(source: String) {
-        val isFailedSourceUpdate = { job: UpdateJob ->
-            val isForSource = job.manga.sourceId == source
-            val hasFailed = job.status == JobStatus.FAILED
-
-            isForSource && hasFailed
+    /**
+     * Fails the source's pending and running jobs that this worker still
+     * owns. (Upstream failed every job not already failed, of any source.)
+     */
+    private suspend fun handleChannelUpdateFailure(
+        source: String,
+        generation: Long,
+    ) {
+        synchronized(runLock) {
+            val failed =
+                tracker.values
+                    .filter { job ->
+                        job.manga.sourceId == source &&
+                            (job.status == JobStatus.PENDING || job.status == JobStatus.RUNNING) &&
+                            ownsLocked(job, generation)
+                    }.map { it.copy(status = JobStatus.FAILED) }
+            failed.forEach { tracker[it.manga.id] = it }
+            recordDeltas(failed)
         }
-
-        // fail all updates for source
-        val sourceUpdateJobs = tracker.filter { (_, job) -> !isFailedSourceUpdate(job) }
-        sourceUpdateJobs.forEach { (mangaId, job) -> tracker[mangaId] = job.copy(status = JobStatus.FAILED) }
-
-        updateStatus(mangaUpdates = sourceUpdateJobs.values.toList())
+        updateStatus()
     }
 
-    private suspend fun process(job: UpdateJob) {
-        // A job of a stopped or replaced run neither runs nor publishes.
-        // Ownership, the tracker and the delta change together: a stop
-        // that clears them never leaves this job's state behind.
+    private suspend fun process(
+        job: UpdateJob,
+        generation: Long,
+    ) {
+        // A job of a stopped or replaced run, or of a cancelled queue,
+        // neither runs nor publishes. Ownership, the tracker and the delta
+        // change together: a stop never leaves this job's state behind.
         synchronized(runLock) {
-            if (!ownsLocked(job)) return
+            if (!ownsLocked(job, generation)) return
             val started = job.copy(status = JobStatus.RUNNING)
             tracker[job.manga.id] = started
             recordDeltas(listOf(started))
@@ -501,7 +527,7 @@ class Updater : IUpdater {
 
         val wasLastJob =
             synchronized(runLock) {
-                if (!ownsLocked(job)) return
+                if (!ownsLocked(job, generation)) return
                 tracker[job.manga.id] = result
                 recordDeltas(listOf(result))
                 tracker.values.none { it.status == JobStatus.PENDING || it.status == JobStatus.RUNNING }
@@ -514,7 +540,7 @@ class Updater : IUpdater {
             return
         }
         // Komu: forced only while the job's run is still the one running.
-        publish(isRunning = true) { ownsLocked(job) }
+        publish(isRunning = true) { ownsLocked(job, generation) }
 
         // Fails when a stop or a newer run came first: nothing is revived.
         if (job.runId == null || transitionRun(job.runId, UpdateRunState.COMPLETED, UpdateRunState.RUNNING)) {
@@ -536,32 +562,37 @@ class Updater : IUpdater {
         forceAll: Boolean,
     ): String {
         val id = UUID.randomUUID().toString()
-        synchronized(runLock) {
-            // A newer run replaces the previous one's start.
-            startJob?.cancel()
-            runId = id
-            runState = UpdateRunState.QUEUED
-            // The previous run's titles, categories and unsent deltas leave
-            // with it, together with the ownership: none of them shows under
-            // this run, even if it is stopped before it queues its own.
-            dropOtherRunsLocked(keep = id)
-            startJob =
-                startScope.launch {
-                    try {
-                        queueLibraryUpdate(id, categories, clear, forceAll)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        logger.error(e) { "Library update $id could not start" }
-                        publish(isRunning = false) {
-                            val current =
-                                runId == id && (runState == UpdateRunState.QUEUED || runState == UpdateRunState.RUNNING)
-                            if (current) runState = UpdateRunState.FAILED
-                            current
+        val replacedStart =
+            synchronized(runLock) {
+                // A newer run replaces the previous one's start.
+                val replaced = startJob
+                runId = id
+                runState = UpdateRunState.QUEUED
+                // The previous run's titles, categories and unsent deltas leave
+                // with it, together with the ownership: none of them shows under
+                // this run, even if it is stopped before it queues its own.
+                dropOtherRunsLocked(keep = id)
+                startJob =
+                    startScope.launch {
+                        try {
+                            queueLibraryUpdate(id, categories, clear, forceAll)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            logger.error(e) { "Library update $id could not start" }
+                            publish(isRunning = false) {
+                                val current =
+                                    runId == id && (runState == UpdateRunState.QUEUED || runState == UpdateRunState.RUNNING)
+                                if (current) runState = UpdateRunState.FAILED
+                                current
+                            }
                         }
                     }
-                }
-        }
+                replaced
+            }
+        // Outside the lock: cancellation runs handlers (a call's cancel and
+        // its event listeners) that must not hold up the updater.
+        replacedStart?.cancel()
         return id
     }
 
@@ -581,10 +612,12 @@ class Updater : IUpdater {
             if (!isQueued(id)) return
 
             if (clear == true) {
-                synchronized(runLock) {
-                    if (!(runId == id && runState == UpdateRunState.QUEUED)) return
-                    clearQueue()
-                }
+                val cleared =
+                    synchronized(runLock) {
+                        if (!(runId == id && runState == UpdateRunState.QUEUED)) return
+                        clearQueueLocked()
+                    }
+                cleared.cancel()
                 publish(isRunning = false) { runId == id && runState == UpdateRunState.QUEUED }
             }
 
@@ -660,7 +693,7 @@ class Updater : IUpdater {
                     val ordered = mangasToUpdate.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER, MangaDataClass::title))
                     // create all jobs before queueing them so that the client can calculate the progress right from the start
                     ordered.forEach { tracker[it.id] = UpdateJob(it, runId = id) }
-                    ordered.forEach { addMangaToQueue(it, id) }
+                    ordered.forEach { addMangaToQueueLocked(it, id) }
                     // Recorded with the queue: a stop clears both or neither.
                     recordDeltas(
                         mangaUpdates = ordered.map { UpdateJob(it, runId = id) },
@@ -684,17 +717,19 @@ class Updater : IUpdater {
     }
 
     override fun addMangasToQueue(mangas: List<MangaDataClass>) {
-        // create all manga update jobs before adding them to the queue so that the client is able to calculate the
-        // progress properly right form the start
-        mangas.forEach { tracker[it.id] = UpdateJob(it) }
-        mangas.forEach { addMangaToQueue(it, runId = null) }
+        synchronized(runLock) {
+            // create all manga update jobs before adding them to the queue so that the client is able to calculate the
+            // progress properly right form the start
+            mangas.forEach { tracker[it.id] = UpdateJob(it) }
+            mangas.forEach { addMangaToQueueLocked(it, runId = null) }
+        }
     }
 
-    private fun addMangaToQueue(
+    private fun addMangaToQueueLocked(
         manga: MangaDataClass,
         runId: String?,
     ) {
-        val updateChannel = getOrCreateUpdateChannelFor(manga.sourceId)
+        val updateChannel = getOrCreateUpdateChannelForLocked(manga.sourceId)
         scope.launch {
             updateChannel.send(UpdateJob(manga, runId = runId))
         }
@@ -726,23 +761,24 @@ class Updater : IUpdater {
                 val active = current != null && (runState == UpdateRunState.QUEUED || runState == UpdateRunState.RUNNING)
                 // A targeted stop of a run that already ended leaves the queue alone.
                 if (runId != null && !active) return LibraryUpdateStopped(current, runState)
-                // What the stop cancels, and the drain waits for.
-                val work = if (active) listOfNotNull(startJob) + scope.coroutineContext.job.children else emptyList()
-                // The start coroutine stops too: nothing is queued after this.
-                startJob?.cancel()
-                startJob = null
                 if (active) runState = UpdateRunState.CANCELLING
+                // The start stops too: nothing is queued after this.
+                val start = startJob
+                startJob = null
                 // A stop never erases a run's titles: only a newer run does.
-                cancelQueueLocked()
-                Stop(current, active, work, LibraryUpdateStopped(current, runState))
+                val detached = detachQueueLocked(listOfNotNull(start))
+                Stop(current, active, detached, LibraryUpdateStopped(current, runState))
             }
+        // Outside the lock: cancellation runs handlers (a call's cancel and
+        // its event listeners) that must not hold up the updater.
+        stop.detached.cancel()
         // Outside `scope`: a start right after the stop clears `scope`, and
         // the stop's statuses must still be published (while it is current).
         notifyFlowScope.launch {
             beforeCapturedPublish?.invoke()
             publish(isRunning = null) { this@Updater.runId == stop.runId }
             if (!stop.active) return@launch
-            stop.work.joinAll()
+            stop.detached.jobs.joinAll()
             publish(isRunning = null) {
                 val current = this@Updater.runId == stop.runId && runState == UpdateRunState.CANCELLING
                 if (current) runState = UpdateRunState.CANCELLED
@@ -755,20 +791,35 @@ class Updater : IUpdater {
     private class Stop(
         val runId: String?,
         val active: Boolean,
-        val work: List<Job>,
+        val detached: DetachedQueue,
         val result: LibraryUpdateStopped,
     )
 
+    /** Work taken off the queue under the run lock, cancelled after it. */
+    private class DetachedQueue(
+        val jobs: List<Job>,
+        private val channels: List<Channel<UpdateJob>>,
+    ) {
+        fun cancel() {
+            jobs.forEach { it.cancel() }
+            channels.forEach { it.cancel() }
+        }
+    }
+
     /**
-     * Cancels the queued and running jobs (and the jobs queued outside the
-     * run, which a stop drops), keeping the run's titles and deltas.
+     * Begins a new queue generation: the current workers, their channels and
+     * the jobs queued outside a run are taken off (no worker owns anything
+     * from here on), to be cancelled after the lock. The run's titles and
+     * deltas stay.
      */
-    private fun cancelQueueLocked() {
-        scope.coroutineContext.cancelChildren()
-        updateChannels.forEach { (_, channel) -> channel.cancel() }
+    private fun detachQueueLocked(extraJobs: List<Job> = emptyList()): DetachedQueue {
+        queueGeneration++
+        val jobs = extraJobs + scope.coroutineContext.job.children
+        val channels = updateChannels.values.toList()
         updateChannels.clear()
         tracker.values.removeIf { it.runId == null }
         synchronized(deltaLock) { mangaUpdates.values.removeIf { it.runId == null } }
+        return DetachedQueue(jobs, channels)
     }
 
     /** Removes what belongs to runs other than [keep] (jobs queued outside a run stay). */
@@ -782,10 +833,9 @@ class Updater : IUpdater {
         updateStatusSkippedMangas = emptyList()
     }
 
-    /** Cancels the queued and running jobs and clears the run's state. */
-    private fun clearQueue() {
-        cancelQueueLocked()
-
+    /** Takes the queued and running jobs off and clears the run's state; the caller cancels them. */
+    private fun clearQueueLocked(): DetachedQueue {
+        val detached = detachQueueLocked()
         tracker.clear()
         synchronized(deltaLock) {
             this.mangaUpdates.clear()
@@ -793,5 +843,6 @@ class Updater : IUpdater {
         }
         this.updateStatusCategories = emptyMap()
         this.updateStatusSkippedMangas = emptyList()
+        return detached
     }
 }

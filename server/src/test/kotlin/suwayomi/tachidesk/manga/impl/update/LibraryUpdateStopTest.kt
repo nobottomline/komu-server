@@ -86,8 +86,20 @@ class LibraryUpdateStopTest : ApplicationTest() {
         val frames = CopyOnWriteArrayList<UpdateStatus>()
         status.onEach { frames.add(it) }.launchIn(scope)
         waitFor { frames.isNotEmpty() }
+        // The opening snapshot comes before the subscription: a publication
+        // that arrives proves the collector is subscribed.
+        val opening = frames.last().sequence
+        kotlinx.coroutines.runBlocking { updateStatus(immediate = true) }
+        waitFor { frames.any { it.sequence > opening } }
         return frames
     }
+
+    /** The titles a status lists (every job state but SKIPPED). */
+    private fun UpdateStatus.titleCount(): Int =
+        mangaStatusMap
+            .filterKeys { it != JobStatus.SKIPPED }
+            .values
+            .sumOf { it.size }
 
     private fun waitFor(
         timeoutMillis: Long = 10_000,
@@ -199,7 +211,7 @@ class LibraryUpdateStopTest : ApplicationTest() {
         waitFor { updater.statusDeprecated.value.sequence > before }
         val afterReset = updater.statusDeprecated.value
         assertEquals(UpdateRunState.CANCELLED, afterReset.runState)
-        assertEquals(1, afterReset.mangaStatusMap.filterKeys { it != JobStatus.SKIPPED }.values.sumOf { it.size })
+        assertEquals(1, afterReset.titleCount())
     }
 
     @Test
@@ -246,6 +258,43 @@ class LibraryUpdateStopTest : ApplicationTest() {
         val ofB = frames.filter { it.runId == runB }
         assertTrue(ofB.all { frame -> frame.mangaStatusMap.values.all { it.isEmpty() } }, "no status of B lists A's title: $ofB")
         assertTrue(ofB.all { it.categoryStatusMap.values.all { it.isEmpty() } }, "nor A's categories")
+    }
+
+    @Test
+    fun `a worker failing after the stop changes none of the run's titles`() {
+        val entered = CompletableDeferred<Unit>()
+        val release = release()
+        val failing =
+            object : UpdateOnlySource() {
+                override val id = 0x5107_0004L
+                override val name = "Failing source"
+
+                override suspend fun getMangaUpdate(
+                    manga: SManga,
+                    chapters: List<SChapter>,
+                    fetchDetails: Boolean,
+                    fetchChapters: Boolean,
+                ): SMangaUpdate {
+                    entered.complete(Unit)
+                    withContext(NonCancellable) { release.await() }
+                    // Not an Exception: it passes the job's catch and fails the worker's flow.
+                    throw NoClassDefFoundError("fixture")
+                }
+            }
+        val categories = category(register(failing), "Failing title A", "Failing title B")
+        val updater = Updater()
+        val frames = updater.record()
+        val runId = updater.startLibraryUpdate(categories, clear = true, forceAll = true)
+        entered.awaitWithin()
+        updater.stopLibraryUpdate(runId)
+        waitFor { frames.any { it.runId == runId && it.runState == UpdateRunState.CANCELLING } }
+
+        release.complete(Unit)
+
+        waitFor(3_000) { frames.any { it.runId == runId && it.runState == UpdateRunState.CANCELLED } }
+        val cancelled = frames.last { it.runId == runId }
+        assertTrue(cancelled.mangaStatusMap[JobStatus.FAILED].isNullOrEmpty(), "nothing is marked FAILED after the stop: $cancelled")
+        assertEquals(2, cancelled.titleCount())
     }
 
     @Test

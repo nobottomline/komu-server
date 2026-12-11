@@ -7,6 +7,7 @@ package suwayomi.tachidesk.manga.impl
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+import eu.kanade.tachiyomi.network.interceptor.withoutCallOwner
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
@@ -48,7 +49,7 @@ import org.jetbrains.exposed.v1.jdbc.update
 import suwayomi.tachidesk.manga.impl.download.DownloadManager
 import suwayomi.tachidesk.manga.impl.download.DownloadManager.EnqueueInput
 import suwayomi.tachidesk.manga.impl.track.Track
-import suwayomi.tachidesk.manga.impl.util.resolveMangaDir
+import suwayomi.tachidesk.manga.impl.util.mangaDirName
 import suwayomi.tachidesk.manga.impl.util.updateChapterDownloadDir
 import suwayomi.tachidesk.manga.model.dataclass.ChapterDataClass
 import suwayomi.tachidesk.manga.model.dataclass.MangaChapterDataClass
@@ -223,19 +224,20 @@ object Chapter {
             }
 
         // Komu: a downloaded chapter's folder is named after the manga and its
-        // source; resolving that may load the source, which is extension code,
-        // so it happens before the protected section.
-        val mangaDir =
-            if (plan.toUpdate.any { it.stored.downloaded } || deletedDownloadedChapterByChapterNumber.isNotEmpty()) {
-                resolveMangaDir(mangaEntry[MangaTable.id].value)
-            } else {
-                null
-            }
+        // source (extension code), so it is named here, from the source this
+        // fetch used, before the protected section, and only when a download
+        // folder may move.
+        val movesDownloads =
+            plan.toUpdate.any { it.stored.downloaded } ||
+                chaptersToInsert.any { inserted ->
+                    deletedDownloadedChapterByChapterNumber[inserted.chapterNumber]?.let { it.scanlator == inserted.scanlator } == true
+                }
+        val mangaDir = if (movesDownloads) mangaDirName(mangaEntry[MangaTable.title], source.toString()) else null
         job.ensureActive()
         // Komu: the commit runs to its end once started. A stop that arrives
         // meanwhile takes effect after it, so a download folder renamed for
         // the new chapter name is never left behind by a rolled-back row.
-        withContext(NonCancellable) {
+        withContext(NonCancellable + withoutCallOwner()) {
             suspendTransaction {
                 // we got some clean up due
                 if (chaptersIdsToDelete.isNotEmpty()) {

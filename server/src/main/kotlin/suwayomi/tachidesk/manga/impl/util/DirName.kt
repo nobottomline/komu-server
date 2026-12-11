@@ -66,11 +66,14 @@ private suspend fun getChapterDir(
 ): String = getMangaDir(mangaId) + "/" + getChapterDirName(title, scanlator)
 
 /**
- * Komu: the download folder of [mangaId] (its title and source's name),
- * resolved before a section that must not run extension code (the source
- * may have to be loaded to name it). See [updateChapterDownloadDir].
+ * Komu: the download folder of a manga named [title] from [sourceName],
+ * for a caller that already holds the source (resolving it by id may load
+ * extension code). See [updateChapterDownloadDir].
  */
-suspend fun resolveMangaDir(mangaId: Int): String = getMangaDir(mangaId)
+fun mangaDirName(
+    title: String,
+    sourceName: String,
+): String = getMangaDir(title, sourceName)
 
 private suspend fun getChapterDir(
     mangaId: Int,
@@ -174,7 +177,7 @@ private fun updateDownloadDir(
 
 private val mutexByManga = ConcurrentHashMap<Int, Mutex>()
 
-/** Komu: [mangaDir], from [resolveMangaDir], avoids resolving the manga's source here. */
+/** Komu: [mangaDir], from [mangaDirName], avoids resolving the manga's source here. */
 suspend fun updateChapterDownloadDir(
     oldChapter: ChapterDataClass,
     newChapter: ChapterDataClass,

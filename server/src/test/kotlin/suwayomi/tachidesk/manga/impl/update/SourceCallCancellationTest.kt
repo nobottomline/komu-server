@@ -4,14 +4,17 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.network.interceptor.CoroutineCallCancellationInterceptor
 import eu.kanade.tachiyomi.network.interceptor.withCancellableCalls
+import eu.kanade.tachiyomi.network.interceptor.withoutCallOwner
 import eu.kanade.tachiyomi.source.model.SManga
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import org.junit.jupiter.api.AfterEach
@@ -142,10 +145,32 @@ class SourceCallCancellationTest {
     @Test
     fun `a call that completed is never cancelled when its owner ends`() {
         val client = client(cancellable = true)
-        val response = runBlocking { withCancellableCalls { client.newCall(GET(server.baseUrl + "/text")).execute() } }
+        val call = client.newCall(GET(server.baseUrl + "/text"))
+        val response = runBlocking { withCancellableCalls { call.execute() } }
 
-        // The owner has completed normally; the body is still read in full.
+        // The owner has completed normally: the call is not cancelled, and its body reads in full.
+        assertTrue(!call.isCanceled())
         assertEquals("hello", response.body.string())
+    }
+
+    @Test
+    fun `a call in a section that must finish is not cancelled with its owner`() {
+        val client = client(cancellable = true)
+        val update =
+            scope.launch {
+                withCancellableCalls {
+                    withContext(NonCancellable + withoutCallOwner()) {
+                        client.newCall(GET(server.baseUrl + "/stall")).execute().close()
+                    }
+                }
+            }
+        server.awaitServed(1)
+
+        update.cancel()
+
+        assertNull(update.joinWithin(1_000), "the protected call goes on")
+        server.close()
+        assertNotNull(update.joinWithin(3_000))
     }
 
     @Test

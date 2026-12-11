@@ -101,9 +101,9 @@ internal fun planChapterList(
 /**
  * Komu: the columns a chapter list update writes to a stored chapter, as the
  * database stores them (a name or scanlator longer than its column is
- * truncated; `memo` as its JSON text, key order included). Equal values mean
- * the update would rewrite the row unchanged, so it is skipped. Data class
- * equality compares floats by bits, the strictest reading.
+ * truncated; `memo` as its JSON text, key order included; a chapter number
+ * of -0.0 as 0.0, which is what H2 keeps). Equal values mean the update
+ * would rewrite the row unchanged, so it is skipped.
  */
 internal data class ChapterListColumns(
     val name: String,
@@ -117,6 +117,9 @@ internal data class ChapterListColumns(
     val pageCount: Int,
 ) {
     companion object {
+        /** H2 keeps -0.0 as 0.0. */
+        private fun storedFloat(value: Float): Float = if (value == 0f) 0f else value
+
         /** The JSON text the memo column stores. */
         private fun memoText(memo: JsonObject): String = if (memo.isEmpty()) "{}" else Json.encodeToString(memo)
 
@@ -130,7 +133,7 @@ internal data class ChapterListColumns(
             ChapterListColumns(
                 name = chapter.name,
                 uploadDate = chapter.uploadDate,
-                chapterNumber = chapter.chapterNumber,
+                chapterNumber = storedFloat(chapter.chapterNumber),
                 scanlator = chapter.scanlator,
                 sourceOrder = chapter.index,
                 realUrl = chapter.realUrl,
@@ -147,7 +150,7 @@ internal data class ChapterListColumns(
         ) = ChapterListColumns(
             name = stored(ChapterTable.name, fetched.name),
             uploadDate = fetched.uploadDate,
-            chapterNumber = fetched.chapterNumber,
+            chapterNumber = storedFloat(fetched.chapterNumber),
             scanlator = fetched.scanlator?.let { stored(ChapterTable.scanlator, it) },
             sourceOrder = fetched.index,
             realUrl = fetched.realUrl,

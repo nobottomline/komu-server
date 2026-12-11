@@ -16,6 +16,7 @@ import okio.Buffer
 import okio.BufferedSource
 import okio.ForwardingSource
 import okio.buffer
+import kotlin.coroutines.CoroutineContext
 import java.io.IOException
 
 /**
@@ -114,6 +115,13 @@ private class BindingReleasingBody(
 
     override fun source(): BufferedSource = source
 }
+
+/**
+ * Komu: a context whose calls belong to no owner, for a section that must
+ * run to its end even when its job is cancelled (with `NonCancellable`): a
+ * call made there is not cancelled with the job.
+ */
+fun withoutCallOwner(): CoroutineContext = callOwner.asContextElement(null)
 
 /**
  * Komu: runs [block] so that the blocking OkHttp calls it makes on its own

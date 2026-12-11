@@ -156,6 +156,15 @@ class ChapterListWriteTest : ApplicationTest() {
     }
 
     @Test
+    fun `a chapter numbered -0 is not rewritten on every fetch`() {
+        val manga = createLibraryManga("Negative zero title")
+        val list = { sourceList(3).onEach { if (it.url == "/c/1") it.chapter_number = -0f } }
+        fetch(manga, list())
+
+        assertEquals(0, fetch(manga, list()))
+    }
+
+    @Test
     fun `renumbering rewrites the rows whose source order moves`() {
         val manga = createLibraryManga("Renumbered list title")
         fetch(manga, sourceList(10))
