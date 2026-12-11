@@ -1,5 +1,6 @@
 package suwayomi.tachidesk.manga.impl.update
 
+import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.interceptor.CoroutineCallCancellationInterceptor
 import eu.kanade.tachiyomi.network.interceptor.withCancellableCalls
 import eu.kanade.tachiyomi.source.model.SManga
@@ -48,6 +49,14 @@ class SourceCallCancellationTest {
 
     private val manga = SManga.create().apply { url = "/title" }
 
+    private fun waitUntil(condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 10_000
+        while (!condition()) {
+            check(System.currentTimeMillis() < deadline) { "timed out" }
+            Thread.sleep(5)
+        }
+    }
+
     private fun Job.joinWithin(millis: Long): Long? =
         runBlocking {
             val started = System.nanoTime()
@@ -59,7 +68,7 @@ class SourceCallCancellationTest {
         // No call-cancellation interceptor: the Rx bridge alone must reach the call.
         val source = StallingSource(server.baseUrl, "/stall", clientOverride = client(cancellable = false))
         val update = scope.launch { source.getMangaUpdate(manga, emptyList(), fetchDetails = false, fetchChapters = true) }
-        server.awaitAccepted(1)
+        server.awaitServed(1)
 
         update.cancel()
 
@@ -71,9 +80,10 @@ class SourceCallCancellationTest {
     fun `cancellation reaches a call reading its body inside the Rx subscription`() {
         val source = StallingSource(server.baseUrl, "/stall-body", clientOverride = client(cancellable = false))
         val update = scope.launch { source.getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = true) }
-        server.awaitAccepted(2)
+        server.awaitServed(2)
         // Both parsers are reading the bodies the server never finishes.
-        Thread.sleep(200)
+        waitUntil { source.parsing.get() == 2 }
+        Thread.sleep(100)
 
         update.cancel()
 
@@ -89,7 +99,7 @@ class SourceCallCancellationTest {
             scope.launch {
                 withCancellableCalls { source.getMangaUpdate(manga, emptyList(), fetchDetails = false, fetchChapters = true) }
             }
-        server.awaitAccepted(2)
+        server.awaitServed(2)
         assertEquals(listOf("/page", "/stall"), server.paths.toList())
 
         update.cancel()
@@ -99,12 +109,21 @@ class SourceCallCancellationTest {
     }
 
     @Test
+    fun `a call that completed is never cancelled when its owner ends`() {
+        val client = client(cancellable = true)
+        val response = runBlocking { withCancellableCalls { client.newCall(GET(server.baseUrl + "/text")).execute() } }
+
+        // The owner has completed normally; the body is still read in full.
+        assertEquals("hello", response.body.string())
+    }
+
+    @Test
     fun `without an owner a nested blocking call outlives the cancellation`() {
         // The control for the test above: the interceptor is what reaches it.
         val source =
             StallingSource(server.baseUrl, "/page", nestedPath = "/stall", clientOverride = client(cancellable = true))
         val update = scope.launch { source.getMangaUpdate(manga, emptyList(), fetchDetails = false, fetchChapters = true) }
-        server.awaitAccepted(2)
+        server.awaitServed(2)
 
         update.cancel()
 

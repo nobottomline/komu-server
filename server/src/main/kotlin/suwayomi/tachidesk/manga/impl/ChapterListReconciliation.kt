@@ -9,7 +9,10 @@ package suwayomi.tachidesk.manga.impl
 
 import eu.kanade.tachiyomi.source.model.SChapter
 import kotlinx.serialization.json.JsonObject
+import org.jetbrains.exposed.v1.core.Column
 import suwayomi.tachidesk.manga.model.dataclass.ChapterDataClass
+import suwayomi.tachidesk.manga.model.table.ChapterTable
+import suwayomi.tachidesk.manga.model.table.columns.TruncatingVarCharColumn
 import kotlin.math.max
 
 /**
@@ -95,9 +98,11 @@ internal fun planChapterList(
 }
 
 /**
- * Komu: the columns a chapter list update writes to a stored chapter. Equal
- * values mean the update would rewrite the row unchanged, so it is skipped.
- * (Data class equality compares floats by bits, the strictest reading.)
+ * Komu: the columns a chapter list update writes to a stored chapter, as the
+ * database stores them (a name or scanlator longer than its column is
+ * truncated). Equal values mean the update would rewrite the row unchanged,
+ * so it is skipped. Data class equality compares floats by bits, the
+ * strictest reading.
  */
 internal data class ChapterListColumns(
     val name: String,
@@ -111,6 +116,11 @@ internal data class ChapterListColumns(
     val pageCount: Int,
 ) {
     companion object {
+        private fun stored(
+            column: Column<*>,
+            value: String,
+        ): String = (column.columnType as TruncatingVarCharColumn).storedValue(value)
+
         /** What [chapter] holds now. */
         fun stored(chapter: ChapterDataClass) =
             ChapterListColumns(
@@ -131,10 +141,10 @@ internal data class ChapterListColumns(
             stored: ChapterDataClass,
             downloadPreserved: Boolean,
         ) = ChapterListColumns(
-            name = fetched.name,
+            name = stored(ChapterTable.name, fetched.name),
             uploadDate = fetched.uploadDate,
             chapterNumber = fetched.chapterNumber,
-            scanlator = fetched.scanlator,
+            scanlator = fetched.scanlator?.let { stored(ChapterTable.scanlator, it) },
             sourceOrder = fetched.index,
             realUrl = fetched.realUrl,
             memo = fetched.memo,

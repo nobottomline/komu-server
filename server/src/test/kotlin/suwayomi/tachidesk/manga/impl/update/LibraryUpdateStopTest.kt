@@ -122,6 +122,14 @@ class LibraryUpdateStopTest : ApplicationTest() {
         assertEquals(listOf("Stop title A", "Stop title B"), titles, "the stopped run keeps its titles")
         Thread.sleep(1_000)
         assertEquals(2, server.accepted.get(), "the second title is never requested: ${server.paths}")
+
+        // A later publication (a status tick, another stop) still shows the stopped run's titles.
+        updater.reset()
+        waitFor { updater.statusDeprecated.value.sequence > cancelled.sequence }
+        val later = updater.statusDeprecated.value
+        assertEquals(UpdateRunState.CANCELLED, later.runState)
+        assertEquals(cancelled.mangaStatusMap, later.mangaStatusMap)
+        assertTrue(!later.running)
     }
 
     @Test
@@ -156,9 +164,12 @@ class LibraryUpdateStopTest : ApplicationTest() {
         Thread.sleep(1_000)
         assertTrue(frames.none { it.runState == UpdateRunState.CANCELLED }, "the worker has not exited yet")
         assertEquals(UpdateRunState.CANCELLING, updater.statusDeprecated.value.runState)
+        assertTrue(updater.statusDeprecated.value.running)
+        assertTrue(updater.getStatus().isRunning, "GraphQL sees the same running work")
 
         release.complete(Unit)
         waitFor(3_000) { frames.any { it.runId == runId && it.runState == UpdateRunState.CANCELLED } }
+        assertTrue(!updater.getStatus().isRunning)
     }
 
     @Test

@@ -41,6 +41,9 @@ fun Call.asObservable(): Observable<Response> {
                         if (!subscriber.isUnsubscribed) {
                             subscriber.onNext(response)
                             subscriber.onCompleted()
+                        } else {
+                            // Komu: unsubscribed while the call returned; nobody will read or close it.
+                            response.close()
                         }
                     } catch (e: Exception) {
                         if (!subscriber.isUnsubscribed) {

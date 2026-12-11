@@ -249,8 +249,10 @@ class Updater : IUpdater {
         currentUpdateTaskId = HAScheduler.schedule(::autoUpdateTask, updateInterval, timeToNextExecution, "global-update")
     }
 
+    // A stopping run's workers are still running until they exit.
     private fun isRunning(): Boolean =
-        tracker.values.toList().any { job -> job.status == JobStatus.PENDING || job.status == JobStatus.RUNNING }
+        synchronized(runLock) { runState == UpdateRunState.CANCELLING } ||
+            tracker.values.toList().any { job -> job.status == JobStatus.PENDING || job.status == JobStatus.RUNNING }
 
     /** Moves run [id] to [to] when it is the current run in one of [from]. */
     private fun transitionRun(
@@ -317,10 +319,7 @@ class Updater : IUpdater {
         mangaUpdates: List<UpdateJob> = emptyList(),
         isRunning: Boolean? = null,
     ) {
-        synchronized(deltaLock) {
-            mangaUpdates.forEach { this.mangaUpdates[it.manga.id] = it }
-            categoryUpdates.forEach { this.categoryUpdates[it.category.id] = it }
-        }
+        recordDeltas(mangaUpdates, categoryUpdates)
 
         if (immediate) {
             publish(isRunning)
@@ -330,6 +329,16 @@ class Updater : IUpdater {
         notifyFlow.send(Unit)
     }
 
+    private fun recordDeltas(
+        mangaUpdates: List<UpdateJob>,
+        categoryUpdates: List<CategoryUpdateJob> = emptyList(),
+    ) {
+        synchronized(deltaLock) {
+            mangaUpdates.forEach { this.mangaUpdates[it.manga.id] = it }
+            categoryUpdates.forEach { this.categoryUpdates[it.category.id] = it }
+        }
+    }
+
     /** Everything one status says, captured together under the run lock. */
     private data class StatusSnapshot(
         val runId: String?,
@@ -337,14 +346,23 @@ class Updater : IUpdater {
         val jobs: List<UpdateJob>,
         val categories: Map<CategoryUpdateStatus, List<CategoryDataClass>>,
         val skipped: List<MangaDataClass>,
+        /** A stopped run's titles as they were at the stop: their job states no longer run. */
+        val stopped: Boolean = false,
     )
 
-    // The status a stop captured, repeated while its run is CANCELLING: the
-    // queue it cleared no longer holds the run's titles.
-    private var stoppingSnapshot: StatusSnapshot? = null
+    // The status a stop captured: the stopped run's titles as they were.
+    // The queue the stop cleared no longer holds them, so every status of
+    // that run (CANCELLING, then CANCELLED) repeats it until a newer run
+    // or queue replaces it.
+    private var stoppedSnapshot: StatusSnapshot? = null
 
     private fun captureLocked(): StatusSnapshot {
-        stoppingSnapshot?.let { if (runState == UpdateRunState.CANCELLING && it.runId == runId) return it }
+        val stopped = stoppedSnapshot
+        if (stopped != null && stopped.runId == runId &&
+            (runState == UpdateRunState.CANCELLING || runState == UpdateRunState.CANCELLED)
+        ) {
+            return stopped.copy(runState = runState, stopped = true)
+        }
         return StatusSnapshot(runId, runState, tracker.values.toList(), updateStatusCategories, updateStatusSkippedMangas)
     }
 
@@ -356,10 +374,11 @@ class Updater : IUpdater {
      * (a stop's status) only while its run is still the current one, so a
      * late publication never puts one run's titles under another run.
      *
-     * The sequence and the snapshot are assigned under one mutex; the
-     * status flow is buffered (`tryEmit`) and the deltas go through the
-     * forwarder, so the order holds and no subscriber holds up a
-     * publication.
+     * The check, the snapshot, the sequence and the emission happen under
+     * the publication mutex and the run lock together, so no run starts or
+     * stops between them. The status flow is buffered (`tryEmit`) and the
+     * deltas go through the forwarder, so the order holds and no
+     * subscriber holds up a publication.
      */
     private suspend fun publish(
         isRunning: Boolean?,
@@ -367,35 +386,41 @@ class Updater : IUpdater {
     ) {
         if (captured != null) beforeCapturedPublish?.invoke()
         publishMutex.withLock {
-            val snapshot =
-                if (captured != null) {
-                    if (synchronized(runLock) { runId } != captured.runId) return
-                    captured
-                } else {
-                    synchronized(runLock) { captureLocked() }
-                }
-            // A stopping run's workers are still running until they exit.
-            val running =
-                snapshot.runState == UpdateRunState.CANCELLING ||
-                    (isRunning ?: snapshot.jobs.any { it.status == JobStatus.PENDING || it.status == JobStatus.RUNNING })
-            val status =
-                UpdateStatus(snapshot.categories, snapshot.jobs, snapshot.skipped, running).copy(
-                    runId = snapshot.runId,
-                    runState = snapshot.runState,
-                    sequence = emissionSequence.incrementAndGet(),
-                    serverInstanceId = serverInstanceId,
-                )
             val updates =
-                synchronized(deltaLock) {
-                    getUpdates(isRunning).also {
-                        whileTakingDeltas?.invoke()
-                        this.mangaUpdates.clear()
-                        this.categoryUpdates.clear()
-                    }
+                synchronized(runLock) {
+                    val snapshot =
+                        if (captured != null) {
+                            if (runId != captured.runId) return
+                            captured
+                        } else {
+                            captureLocked()
+                        }
+                    // A stopped run runs while its workers are still exiting (CANCELLING).
+                    val running =
+                        if (snapshot.stopped) {
+                            snapshot.runState == UpdateRunState.CANCELLING
+                        } else {
+                            isRunning ?: snapshot.jobs.any { it.status == JobStatus.PENDING || it.status == JobStatus.RUNNING }
+                        }
+                    val status =
+                        UpdateStatus(snapshot.categories, snapshot.jobs, snapshot.skipped, running).copy(
+                            runId = snapshot.runId,
+                            runState = snapshot.runState,
+                            sequence = emissionSequence.incrementAndGet(),
+                            serverInstanceId = serverInstanceId,
+                        )
+                    val updates =
+                        synchronized(deltaLock) {
+                            getUpdates(running).also {
+                                whileTakingDeltas?.invoke()
+                                this.mangaUpdates.clear()
+                                this.categoryUpdates.clear()
+                            }
+                        }
+                    _status.update { status }
+                    statusFlow.tryEmit(status)
+                    updates
                 }
-
-            _status.update { status }
-            statusFlow.tryEmit(status)
             pendingUpdates = pendingUpdates?.then(updates) ?: updates
         }
         updatesPending.trySend(Unit)
@@ -429,7 +454,7 @@ class Updater : IUpdater {
             }.catch {
                 logger.error(it) { "Error during updates (source: $source)" }
                 handleChannelUpdateFailure(source)
-            }.onCompletion { updateChannels.remove(source) }
+            }.onCompletion { updateChannels.remove(source, channel) }
             .launchIn(scope)
         return channel
     }
@@ -451,12 +476,15 @@ class Updater : IUpdater {
 
     private suspend fun process(job: UpdateJob) {
         // A job of a stopped or replaced run neither runs nor publishes.
-        val started =
-            synchronized(runLock) {
-                if (!ownsLocked(job)) return
-                job.copy(status = JobStatus.RUNNING).also { tracker[job.manga.id] = it }
-            }
-        updateStatus(mangaUpdates = listOf(started))
+        // Ownership, the tracker and the delta change together: a stop
+        // that clears them never leaves this job's state behind.
+        synchronized(runLock) {
+            if (!ownsLocked(job)) return
+            val started = job.copy(status = JobStatus.RUNNING)
+            tracker[job.manga.id] = started
+            recordDeltas(listOf(started))
+        }
+        updateStatus()
 
         val result =
             try {
@@ -483,12 +511,13 @@ class Updater : IUpdater {
             synchronized(runLock) {
                 if (!ownsLocked(job)) return
                 tracker[job.manga.id] = result
+                recordDeltas(listOf(result))
                 tracker.values.none { it.status == JobStatus.PENDING || it.status == JobStatus.RUNNING }
             }
 
         // in case this is the last update job, the running flag has to be true, before it gets set to false, to be able
         // to properly clear the dataloader store in UpdateType
-        updateStatus(immediate = wasLastJob, isRunning = true, mangaUpdates = listOf(result))
+        updateStatus(immediate = wasLastJob, isRunning = true)
 
         if (wasLastJob) {
             // Fails when a stop or a newer run came first: nothing is revived.
@@ -517,7 +546,7 @@ class Updater : IUpdater {
             startJob?.cancel()
             runId = id
             runState = UpdateRunState.QUEUED
-            stoppingSnapshot = null
+            stoppedSnapshot = null
             startJob =
                 startScope.launch {
                     try {
@@ -630,6 +659,14 @@ class Updater : IUpdater {
                     // create all jobs before queueing them so that the client can calculate the progress right from the start
                     ordered.forEach { tracker[it.id] = UpdateJob(it, runId = id) }
                     ordered.forEach { addMangaToQueue(it, id) }
+                    // Recorded with the queue: a stop clears both or neither.
+                    recordDeltas(
+                        mangaUpdates = ordered.map { UpdateJob(it, runId = id) },
+                        categoryUpdates =
+                            updateStatusCategories[CategoryUpdateStatus.UPDATING]
+                                ?.map { CategoryUpdateJob(it, CategoryUpdateStatus.UPDATING) }
+                                .orEmpty(),
+                    )
                     true
                 }
 
@@ -640,21 +677,13 @@ class Updater : IUpdater {
                 return
             }
 
-            scope.launch {
-                updateStatus(
-                    categoryUpdates =
-                        updateStatusCategories[CategoryUpdateStatus.UPDATING]
-                            ?.map {
-                                CategoryUpdateJob(it, CategoryUpdateStatus.UPDATING)
-                            }.orEmpty(),
-                    mangaUpdates = mangasToUpdate.map { UpdateJob(it, runId = id) },
-                    isRunning = true,
-                )
-            }
+            updateStatus()
         }
     }
 
     override fun addMangasToQueue(mangas: List<MangaDataClass>) {
+        // Komu: the status shows this queue, not a stopped run's titles.
+        synchronized(runLock) { stoppedSnapshot = null }
         // create all manga update jobs before adding them to the queue so that the client is able to calculate the
         // progress properly right form the start
         mangas.forEach { tracker[it.id] = UpdateJob(it) }
@@ -701,27 +730,33 @@ class Updater : IUpdater {
                 // The start coroutine stops too: nothing is queued after this.
                 startJob?.cancel()
                 startJob = null
-                if (active) runState = UpdateRunState.CANCELLING
-                val snapshot = if (active) captureLocked() else null
-                if (snapshot != null) stoppingSnapshot = snapshot
+                if (active) {
+                    runState = UpdateRunState.CANCELLING
+                    stoppedSnapshot = captureLocked()
+                }
                 clearQueue()
-                Stop(snapshot, work, LibraryUpdateStopped(current, runState))
+                Stop(captureLocked(), active, work, LibraryUpdateStopped(current, runState))
             }
         // Outside `scope`: a start right after the stop clears `scope`, and
         // the stop's statuses must still be published (while it is current).
         notifyFlowScope.launch {
-            publish(isRunning = false, captured = stop.snapshot)
-            val stopping = stop.snapshot ?: return@launch
+            publish(isRunning = null, captured = stop.snapshot)
+            if (!stop.active) return@launch
             stop.work.joinAll()
-            if (transitionRun(stopping.runId, UpdateRunState.CANCELLED, UpdateRunState.CANCELLING)) {
-                publish(isRunning = false, captured = stopping.copy(runState = UpdateRunState.CANCELLED))
-            }
+            val cancelled =
+                synchronized(runLock) {
+                    if (this@Updater.runId != stop.snapshot.runId || runState != UpdateRunState.CANCELLING) return@launch
+                    runState = UpdateRunState.CANCELLED
+                    captureLocked()
+                }
+            publish(isRunning = false, captured = cancelled)
         }
         return stop.result
     }
 
     private class Stop(
-        val snapshot: StatusSnapshot?,
+        val snapshot: StatusSnapshot,
+        val active: Boolean,
         val work: List<Job>,
         val result: LibraryUpdateStopped,
     )

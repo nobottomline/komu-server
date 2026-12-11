@@ -77,6 +77,7 @@ class ChapterListWriteTest : ApplicationTest() {
     private fun sourceList(
         count: Int,
         rename: Map<Int, String> = emptyMap(),
+        scanlator: String? = null,
     ): List<SChapter> =
         (count downTo 1).map { n ->
             SChapter.create().apply {
@@ -84,6 +85,7 @@ class ChapterListWriteTest : ApplicationTest() {
                 name = rename[n] ?: "Chapter $n"
                 chapter_number = n.toFloat()
                 date_upload = 1_700_000_000_000 + n
+                this.scanlator = scanlator
             }
         }
 
@@ -139,6 +141,18 @@ class ChapterListWriteTest : ApplicationTest() {
         assertEquals("Chapter 500 (fixed)", after.getValue("/c/500").name)
         assertEquals(before.getValue("/c/500").id, after.getValue("/c/500").id)
         assertEquals(before - "/c/500", after - "/c/500" - "/c/1001", "every other row is as it was")
+    }
+
+    @Test
+    fun `values longer than their columns are compared as stored`() {
+        val manga = createLibraryManga("Long values title")
+        val longName = "Chapter " + "n".repeat(600)
+        val longScanlator = "Group " + "s".repeat(300)
+        val list = { sourceList(3, rename = mapOf(2 to longName), scanlator = longScanlator) }
+        fetch(manga, list())
+
+        assertEquals(0, fetch(manga, list()), "a truncated value that did not change is not rewritten")
+        assertEquals(512, stored(manga).first { it.url == "/c/2" }.name.length)
     }
 
     @Test

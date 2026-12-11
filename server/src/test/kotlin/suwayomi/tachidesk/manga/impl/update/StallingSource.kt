@@ -21,14 +21,17 @@ import kotlin.concurrent.thread
  *
  * - `/stall`: reads the request and never answers;
  * - `/stall-body`: answers the headers and the start of a long body, then stops;
+ * - `/text`: a complete page reading `hello`;
  * - anything else: a complete, empty page.
  *
- * It counts the connections it accepted and the ones the client closed.
+ * It counts the connections it accepted, the requests it read (after their
+ * response head, if any, was sent) and the connections the client closed.
  */
 class StallingHttpServer : Closeable {
     private val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
     private val sockets = CopyOnWriteArrayList<Socket>()
     val accepted = AtomicInteger()
+    val served = AtomicInteger()
     val closedByClient = AtomicInteger()
     val paths = CopyOnWriteArrayList<String>()
 
@@ -58,16 +61,20 @@ class StallingHttpServer : Closeable {
             paths += path
             val output = socket.getOutputStream()
             when (path) {
-                "/stall" -> {}
+                "/stall" -> {
+                    served.incrementAndGet()
+                }
 
                 "/stall-body" -> {
                     output.write(STALLED_BODY_HEAD.toByteArray())
                     output.flush()
+                    served.incrementAndGet()
                 }
 
                 else -> {
-                    output.write(EMPTY_PAGE.toByteArray())
+                    output.write((if (path == "/text") TEXT_PAGE else EMPTY_PAGE).toByteArray())
                     output.flush()
+                    served.incrementAndGet()
                     return
                 }
             }
@@ -85,6 +92,11 @@ class StallingHttpServer : Closeable {
         count: Int,
         timeoutMillis: Long = 10_000,
     ) = awaitCount(accepted, count, timeoutMillis)
+
+    fun awaitServed(
+        count: Int,
+        timeoutMillis: Long = 10_000,
+    ) = awaitCount(served, count, timeoutMillis)
 
     fun awaitClosedByClient(
         count: Int,
@@ -111,6 +123,7 @@ class StallingHttpServer : Closeable {
     private companion object {
         const val STALLED_BODY_HEAD = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1000000\r\n\r\n<html>"
         const val EMPTY_PAGE = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        const val TEXT_PAGE = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
     }
 }
 
@@ -121,7 +134,8 @@ class StallingHttpServer : Closeable {
  *
  * Its details and chapter list come from [path]; when [nestedPath] is set,
  * the chapter list parser fetches a second page from it with a blocking
- * `execute()`, as many extensions do.
+ * `execute()`, as many extensions do. [parsing] counts the parsers that
+ * started reading a body.
  */
 @Suppress("OVERRIDE_DEPRECATION")
 class StallingSource(
@@ -134,10 +148,12 @@ class StallingSource(
     override val lang = "en"
     override val supportsLatest = false
     override val client: OkHttpClient get() = clientOverride ?: super.client
+    val parsing = AtomicInteger()
 
     override fun mangaDetailsRequest(manga: SManga): Request = GET(baseUrl + path, headers)
 
     override fun mangaDetailsParse(response: Response): SManga {
+        parsing.incrementAndGet()
         response.body.string()
         return SManga.create().apply { title = "Stalling title" }
     }
@@ -145,6 +161,7 @@ class StallingSource(
     override fun chapterListRequest(manga: SManga): Request = GET(baseUrl + path, headers)
 
     override fun chapterListParse(response: Response): List<SChapter> {
+        parsing.incrementAndGet()
         response.body.string()
         nestedPath?.let { nested -> client.newCall(GET(baseUrl + nested, headers)).execute().use { it.body.string() } }
         return listOf(

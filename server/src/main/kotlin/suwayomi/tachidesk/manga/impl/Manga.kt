@@ -26,6 +26,8 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.reactivecircus.cache4k.Cache
 import io.javalin.http.HttpStatus
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -194,28 +196,53 @@ object Manga {
      * Komu: the write runs to its end once started. A cancellation that
      * arrives meanwhile (a stopped library update) takes effect after it, so
      * a download folder renamed for a new title is never left behind by a
-     * rolled-back row.
+     * rolled-back row. Extension code (`getMangaUrl`) runs before it, and a
+     * cancellation that came first skips the write.
      */
     suspend fun updateMangaDatabase(
         mangaEntry: ResultRow,
         source: Source,
         sManga: SManga,
-    ): SManga = withContext(NonCancellable) { writeMangaDatabase(mangaEntry, source, sManga) }
+    ): SManga {
+        val currentTitle = mangaEntry[MangaTable.title]
+        val remoteTitle =
+            try {
+                sManga.title
+            } catch (_: UninitializedPropertyAccessException) {
+                ""
+            }
+        val realUrl =
+            runCatching {
+                (source as? HttpSource)?.getMangaUrl(
+                    SManga.create().apply {
+                        url = mangaEntry[MangaTable.url]
+                        title = remoteTitle.ifEmpty { currentTitle }
+                        thumbnail_url = mangaEntry[MangaTable.thumbnail_url]
+                        artist = sManga.artist ?: mangaEntry[MangaTable.artist]
+                        author = sManga.author ?: mangaEntry[MangaTable.author]
+                        description = sManga.description ?: mangaEntry[MangaTable.description]
+                        genre = sManga.genre ?: mangaEntry[MangaTable.genre]
+                        status = sManga.status
+                        update_strategy = sManga.update_strategy
+                        memo = sManga.memo
+                    },
+                )
+            }.getOrNull()
+        currentCoroutineContext().ensureActive()
+        withContext(NonCancellable) { writeMangaDatabase(mangaEntry, source, sManga, remoteTitle, realUrl) }
+        return sManga
+    }
 
     private suspend fun writeMangaDatabase(
         mangaEntry: ResultRow,
         source: Source,
         sManga: SManga,
-    ): SManga {
+        remoteTitle: String,
+        realUrl: String?,
+    ) {
         suspendTransaction {
             val mangaId = mangaEntry[MangaTable.id].value
             val currentTitle = mangaEntry[MangaTable.title]
-            val remoteTitle =
-                try {
-                    sManga.title
-                } catch (_: UninitializedPropertyAccessException) {
-                    ""
-                }
 
             val hasChangedTitle = remoteTitle.isNotEmpty() && remoteTitle != currentTitle
             val canUpdateTitle =
@@ -240,23 +267,7 @@ object Manga {
                     clearThumbnail(mangaId)
                 }
 
-                it[MangaTable.realUrl] =
-                    runCatching {
-                        (source as? HttpSource)?.getMangaUrl(
-                            SManga.create().apply {
-                                url = mangaEntry[MangaTable.url]
-                                title = remoteTitle.ifEmpty { currentTitle }
-                                thumbnail_url = mangaEntry[MangaTable.thumbnail_url]
-                                artist = sManga.artist ?: mangaEntry[MangaTable.artist]
-                                author = sManga.author ?: mangaEntry[MangaTable.author]
-                                description = sManga.description ?: mangaEntry[MangaTable.description]
-                                genre = sManga.genre ?: mangaEntry[MangaTable.genre]
-                                status = sManga.status
-                                update_strategy = sManga.update_strategy
-                                memo = sManga.memo
-                            },
-                        )
-                    }.getOrNull()
+                it[MangaTable.realUrl] = realUrl
 
                 it[MangaTable.lastFetchedAt] = Instant.now().epochSecond
 
@@ -264,8 +275,6 @@ object Manga {
                 it[MangaTable.memo] = sManga.memo
             }
         }
-
-        return sManga
     }
 
     suspend fun getMangaFull(

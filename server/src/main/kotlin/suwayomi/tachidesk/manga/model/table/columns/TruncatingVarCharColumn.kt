@@ -22,11 +22,12 @@ class TruncatingVarCharColumn(
     override fun notNullValueToDB(value: String): Any {
         if (value.length > colLength) {
             logger.warn { "Value of column \"$table::$name\" exceeds length (${value.length} > $colLength)" }
-            return value.take(colLength - 3) + "..."
         }
-
-        return value
+        return storedValue(value)
     }
+
+    /** Komu: the value this column stores for [value]. */
+    fun storedValue(value: String): String = if (value.length > colLength) value.take(colLength - 3) + "..." else value
 
     override fun validateValueBeforeUpdate(value: String?) {
         // not necessary, value gets truncated before inserting it into the database
