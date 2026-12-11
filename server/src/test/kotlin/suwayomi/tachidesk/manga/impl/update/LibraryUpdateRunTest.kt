@@ -162,7 +162,10 @@ class LibraryUpdateRunTest : ApplicationTest() {
                 Thread { repeat(125) { updater.reset() } }.also { it.start() }
             }
         threads.forEach { it.join() }
-        waitFor { frames.size >= 1_001 }
+        // The flow is latest-wins for a slow subscriber (DROP_OLDEST): what
+        // must hold is the order and that the last frame is the snapshot.
+        waitFor { updater.statusDeprecated.value.sequence >= 1_000 }
+        waitFor { frames.last().sequence == updater.statusDeprecated.value.sequence }
         Thread.sleep(200)
         val sequences = frames.drop(1).map { it.sequence }
         val inversions = sequences.zipWithNext().count { (a, b) -> b <= a }
@@ -331,6 +334,9 @@ class LibraryUpdateRunTest : ApplicationTest() {
         Thread.sleep(200)
 
         repeat(200) { updater.reset() }
+        // A stop's status is published only while its run is current: let
+        // them all land before a run replaces it.
+        waitFor { updater.statusDeprecated.value.sequence >= 200 }
         val runId = updater.startLibraryUpdate(category(), clear = true, forceAll = true)
 
         waitFor { updater.statusDeprecated.value.let { it.runId == runId && it.runState == UpdateRunState.COMPLETED } }
