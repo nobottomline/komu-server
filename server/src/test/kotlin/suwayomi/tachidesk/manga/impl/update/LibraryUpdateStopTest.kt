@@ -1,0 +1,189 @@
+package suwayomi.tachidesk.manga.impl.update
+
+import eu.kanade.tachiyomi.source.model.SChapter
+import eu.kanade.tachiyomi.source.model.SManga
+import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.withContext
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.jetbrains.exposed.v1.jdbc.update
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Test
+import suwayomi.tachidesk.manga.impl.Category
+import suwayomi.tachidesk.manga.impl.CategoryManga
+import suwayomi.tachidesk.manga.impl.util.source.GetSource
+import suwayomi.tachidesk.manga.model.dataclass.CategoryDataClass
+import suwayomi.tachidesk.manga.model.table.CategoryMangaTable
+import suwayomi.tachidesk.manga.model.table.ChapterTable
+import suwayomi.tachidesk.manga.model.table.MangaTable
+import suwayomi.tachidesk.test.ApplicationTest
+import suwayomi.tachidesk.test.clearTables
+import suwayomi.tachidesk.test.createLibraryManga
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+/**
+ * Komu: a stop reaches the run's in-flight source calls, starts no further
+ * title, is addressed by run, and reports CANCELLED only once the run's
+ * workers have exited.
+ */
+class LibraryUpdateStopTest : ApplicationTest() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val categories = mutableListOf<Int>()
+    private val sources = mutableListOf<Long>()
+    private val server = StallingHttpServer()
+
+    @AfterEach
+    fun cleanup() {
+        scope.cancel()
+        server.close()
+        sources.forEach { GetSource.unregisterSource(it) }
+        categories.forEach { Category.removeCategory(it) }
+        clearTables(CategoryMangaTable, ChapterTable, MangaTable)
+    }
+
+    /** A category holding one library title per name, all from [sourceId]. */
+    private fun category(
+        sourceId: Long,
+        vararg titles: String,
+    ): List<CategoryDataClass> {
+        val id = Category.createCategory("Library update stop fixture ${categories.size}")
+        categories += id
+        titles.forEach { title ->
+            val manga = createLibraryManga(title)
+            transaction { MangaTable.update({ MangaTable.id eq manga }) { it[sourceReference] = sourceId } }
+            CategoryManga.addMangaToCategory(manga, id)
+        }
+        return listOf(assertNotNull(Category.getCategoryById(id)))
+    }
+
+    private fun register(source: eu.kanade.tachiyomi.source.Source): Long {
+        GetSource.registerSource(source.id to source)
+        sources += source.id
+        return source.id
+    }
+
+    private fun Updater.record(): MutableList<UpdateStatus> {
+        val frames = CopyOnWriteArrayList<UpdateStatus>()
+        status.onEach { frames.add(it) }.launchIn(scope)
+        waitFor { frames.isNotEmpty() }
+        return frames
+    }
+
+    private fun waitFor(
+        timeoutMillis: Long = 10_000,
+        condition: () -> Boolean,
+    ) {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        while (!condition()) {
+            check(System.currentTimeMillis() < deadline) { "timed out" }
+            Thread.sleep(5)
+        }
+    }
+
+    @Test
+    fun `a stop cancels the run's blocked source calls and starts no further title`() {
+        // Production client (with the call-cancellation interceptor); details and chapters stall.
+        val sourceId = register(StallingSource(server.baseUrl, "/stall", name = "Stalling stop source"))
+        val categories = category(sourceId, "Stop title A", "Stop title B")
+        val updater = Updater()
+        val frames = updater.record()
+
+        val runId = updater.startLibraryUpdate(categories, clear = true, forceAll = true)
+        // One title at a time per source: the first title's details and chapter list.
+        server.awaitAccepted(2)
+        val stopped = updater.stopLibraryUpdate(runId)
+
+        assertEquals(LibraryUpdateStopped(runId, UpdateRunState.CANCELLING), stopped)
+        waitFor(3_000) { frames.any { it.runId == runId && it.runState == UpdateRunState.CANCELLED } }
+        server.awaitClosedByClient(2, 3_000)
+        val cancelling = frames.first { it.runId == runId && it.runState == UpdateRunState.CANCELLING }
+        assertTrue(cancelling.running, "a stopping run is still running")
+        val cancelled = frames.first { it.runId == runId && it.runState == UpdateRunState.CANCELLED }
+        assertTrue(cancelling.sequence < cancelled.sequence)
+        assertTrue(!cancelled.running)
+        val titles =
+            cancelled.mangaStatusMap
+                .filterKeys { it != JobStatus.SKIPPED }
+                .values
+                .flatten()
+                .map { it.title }
+                .sorted()
+        assertEquals(listOf("Stop title A", "Stop title B"), titles, "the stopped run keeps its titles")
+        Thread.sleep(1_000)
+        assertEquals(2, server.accepted.get(), "the second title is never requested: ${server.paths}")
+    }
+
+    @Test
+    fun `CANCELLED waits for a worker that cannot be interrupted`() {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val stubborn =
+            object : UpdateOnlySource() {
+                override val id = 0x5107_0001L
+                override val name = "Uninterruptible source"
+
+                override suspend fun getMangaUpdate(
+                    manga: SManga,
+                    chapters: List<SChapter>,
+                    fetchDetails: Boolean,
+                    fetchChapters: Boolean,
+                ): SMangaUpdate {
+                    entered.complete(Unit)
+                    withContext(NonCancellable) { release.await() }
+                    return SMangaUpdate(manga, chapters)
+                }
+            }
+        val categories = category(register(stubborn), "Uninterruptible title")
+        val updater = Updater()
+        val frames = updater.record()
+
+        val runId = updater.startLibraryUpdate(categories, clear = true, forceAll = true)
+        kotlinx.coroutines.runBlocking { entered.await() }
+        updater.stopLibraryUpdate(runId)
+
+        waitFor { frames.any { it.runId == runId && it.runState == UpdateRunState.CANCELLING } }
+        Thread.sleep(1_000)
+        assertTrue(frames.none { it.runState == UpdateRunState.CANCELLED }, "the worker has not exited yet")
+        assertEquals(UpdateRunState.CANCELLING, updater.statusDeprecated.value.runState)
+
+        release.complete(Unit)
+        waitFor(3_000) { frames.any { it.runId == runId && it.runState == UpdateRunState.CANCELLED } }
+    }
+
+    @Test
+    fun `a stop for a run that is no longer current changes nothing`() {
+        val sourceId = register(StallingSource(server.baseUrl, "/stall", name = "Stalling stale-stop source"))
+        val updater = Updater()
+        val frames = updater.record()
+        val first = updater.startLibraryUpdate(category(sourceId), clear = true, forceAll = true)
+        waitFor { updater.statusDeprecated.value.let { it.runId == first && it.runState == UpdateRunState.COMPLETED } }
+
+        val second = updater.startLibraryUpdate(category(sourceId, "Stale stop title"), clear = true, forceAll = true)
+        server.awaitAccepted(2)
+        val stale = updater.stopLibraryUpdate(first)
+
+        assertEquals(LibraryUpdateStopped(second, UpdateRunState.RUNNING), stale)
+        Thread.sleep(500)
+        assertTrue(frames.none { it.runId == second && it.runState == UpdateRunState.CANCELLING }, "the newer run goes on")
+        assertEquals(0, server.closedByClient.get(), "its calls are still open")
+
+        assertEquals(LibraryUpdateStopped(second, UpdateRunState.CANCELLING), updater.stopLibraryUpdate(second))
+        waitFor(3_000) { frames.any { it.runId == second && it.runState == UpdateRunState.CANCELLED } }
+        assertEquals(
+            LibraryUpdateStopped(second, UpdateRunState.CANCELLED),
+            updater.stopLibraryUpdate(second),
+            "a repeated stop of an ended run changes nothing",
+        )
+    }
+}

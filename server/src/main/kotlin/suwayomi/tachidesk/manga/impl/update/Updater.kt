@@ -2,6 +2,7 @@ package suwayomi.tachidesk.manga.impl.update
 
 import android.app.Application
 import android.content.Context
+import eu.kanade.tachiyomi.network.interceptor.withCancellableCalls
 import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
@@ -14,6 +15,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +28,8 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -326,7 +331,7 @@ class Updater : IUpdater {
     }
 
     /** Everything one status says, captured together under the run lock. */
-    private class StatusSnapshot(
+    private data class StatusSnapshot(
         val runId: String?,
         val runState: UpdateRunState?,
         val jobs: List<UpdateJob>,
@@ -334,8 +339,14 @@ class Updater : IUpdater {
         val skipped: List<MangaDataClass>,
     )
 
-    private fun captureLocked() =
-        StatusSnapshot(runId, runState, tracker.values.toList(), updateStatusCategories, updateStatusSkippedMangas)
+    // The status a stop captured, repeated while its run is CANCELLING: the
+    // queue it cleared no longer holds the run's titles.
+    private var stoppingSnapshot: StatusSnapshot? = null
+
+    private fun captureLocked(): StatusSnapshot {
+        stoppingSnapshot?.let { if (runState == UpdateRunState.CANCELLING && it.runId == runId) return it }
+        return StatusSnapshot(runId, runState, tracker.values.toList(), updateStatusCategories, updateStatusSkippedMangas)
+    }
 
     /** Test seam: suspends the publication of a captured (stop) status. */
     internal var beforeCapturedPublish: (suspend () -> Unit)? = null
@@ -363,8 +374,10 @@ class Updater : IUpdater {
                 } else {
                     synchronized(runLock) { captureLocked() }
                 }
+            // A stopping run's workers are still running until they exit.
             val running =
-                isRunning ?: snapshot.jobs.any { it.status == JobStatus.PENDING || it.status == JobStatus.RUNNING }
+                snapshot.runState == UpdateRunState.CANCELLING ||
+                    (isRunning ?: snapshot.jobs.any { it.status == JobStatus.PENDING || it.status == JobStatus.RUNNING })
             val status =
                 UpdateStatus(snapshot.categories, snapshot.jobs, snapshot.skipped, running).copy(
                     runId = snapshot.runId,
@@ -448,14 +461,20 @@ class Updater : IUpdater {
         val result =
             try {
                 logger.info { "Updating ${job.manga}" }
-                Manga.updateMangaAndChapters(
-                    job.manga.id,
-                    updateManga = serverConfig.updateMangas.value || !job.manga.initialized,
-                )
+                // Komu: a stop cancels this job, and with it the source's
+                // blocking HTTP calls (see `withCancellableCalls`).
+                withCancellableCalls {
+                    Manga.updateMangaAndChapters(
+                        job.manga.id,
+                        updateManga = serverConfig.updateMangas.value || !job.manga.initialized,
+                    )
+                }
                 job.copy(status = JobStatus.COMPLETE)
             } catch (e: Exception) {
-                logger.error(e) { "Error while updating ${job.manga}" }
                 if (e is CancellationException) throw e
+                // A call cancelled by a stop fails as an IOException: the stop is the outcome.
+                currentCoroutineContext().ensureActive()
+                logger.error(e) { "Error while updating ${job.manga}" }
                 job.copy(status = JobStatus.FAILED)
             }
         beforeJobResult?.invoke(job)
@@ -498,6 +517,7 @@ class Updater : IUpdater {
             startJob?.cancel()
             runId = id
             runState = UpdateRunState.QUEUED
+            stoppingSnapshot = null
             startJob =
                 startScope.launch {
                     try {
@@ -652,27 +672,59 @@ class Updater : IUpdater {
     }
 
     override fun reset() {
-        // Komu: a stop ends the current run as CANCELLED. Its last status
-        // (its id, CANCELLED, the titles checked so far and the rest still
-        // pending) is captured with the transition, under the run lock,
-        // before the queue is cleared.
-        val captured =
+        stopLibraryUpdate(runId = null)
+    }
+
+    /**
+     * Komu: a stop. It ends the current run, or run [runId] only while that
+     * run is current (a stale stop changes nothing), and returns the run
+     * and state it leaves.
+     *
+     * Under the run lock, an active run becomes CANCELLING, its last status
+     * (its id, the titles checked so far and the rest still pending) is
+     * captured, and the queue is cleared: no job starts after this, and the
+     * running ones are cancelled together with their HTTP calls. That status
+     * is published at once as CANCELLING, and again as CANCELLED once every
+     * cancelled coroutine (the start and every source worker) has exited, so
+     * CANCELLED means no work of the run is left.
+     */
+    override fun stopLibraryUpdate(runId: String?): LibraryUpdateStopped {
+        val stop =
             synchronized(runLock) {
+                val current = this.runId
+                if (runId != null && runId != current) return LibraryUpdateStopped(current, runState)
+                val active = current != null && (runState == UpdateRunState.QUEUED || runState == UpdateRunState.RUNNING)
+                // A targeted stop of a run that already ended leaves the queue alone.
+                if (runId != null && !active) return LibraryUpdateStopped(current, runState)
+                // What the stop cancels, and the drain waits for.
+                val work = if (active) listOfNotNull(startJob) + scope.coroutineContext.job.children else emptyList()
                 // The start coroutine stops too: nothing is queued after this.
                 startJob?.cancel()
                 startJob = null
-                val active = runId != null && (runState == UpdateRunState.QUEUED || runState == UpdateRunState.RUNNING)
-                if (active) runState = UpdateRunState.CANCELLED
+                if (active) runState = UpdateRunState.CANCELLING
                 val snapshot = if (active) captureLocked() else null
+                if (snapshot != null) stoppingSnapshot = snapshot
                 clearQueue()
-                snapshot
+                Stop(snapshot, work, LibraryUpdateStopped(current, runState))
             }
         // Outside `scope`: a start right after the stop clears `scope`, and
-        // the cancelled status must still be published (while it is current).
+        // the stop's statuses must still be published (while it is current).
         notifyFlowScope.launch {
-            publish(isRunning = false, captured = captured)
+            publish(isRunning = false, captured = stop.snapshot)
+            val stopping = stop.snapshot ?: return@launch
+            stop.work.joinAll()
+            if (transitionRun(stopping.runId, UpdateRunState.CANCELLED, UpdateRunState.CANCELLING)) {
+                publish(isRunning = false, captured = stopping.copy(runState = UpdateRunState.CANCELLED))
+            }
         }
+        return stop.result
     }
+
+    private class Stop(
+        val snapshot: StatusSnapshot?,
+        val work: List<Job>,
+        val result: LibraryUpdateStopped,
+    )
 
     /** Cancels the queued and running jobs and clears the run's state. */
     private fun clearQueue() {

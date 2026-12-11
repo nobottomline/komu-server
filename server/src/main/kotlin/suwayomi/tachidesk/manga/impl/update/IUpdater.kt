@@ -41,5 +41,14 @@ interface IUpdater {
 
     fun reset()
 
+    /**
+     * Komu: stops the current library update like [reset], or only run
+     * [runId] while it is current, and reports the run and state it leaves.
+     */
+    fun stopLibraryUpdate(runId: String?): LibraryUpdateStopped {
+        reset()
+        return LibraryUpdateStopped(null, null)
+    }
+
     fun getStatus(): UpdateUpdates
 }

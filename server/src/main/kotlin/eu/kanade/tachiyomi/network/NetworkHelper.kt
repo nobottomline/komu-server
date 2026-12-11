@@ -9,6 +9,7 @@ package eu.kanade.tachiyomi.network
 
 import android.content.Context
 import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
+import eu.kanade.tachiyomi.network.interceptor.CoroutineCallCancellationInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UncaughtExceptionInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -84,6 +85,7 @@ class NetworkHelper(
                             maxSize = 5L * 1024 * 1024, // 5 MiB
                         ),
                     ).addInterceptor(UncaughtExceptionInterceptor())
+                    .addInterceptor(CoroutineCallCancellationInterceptor())
                     .addInterceptor(UserAgentInterceptor(::defaultUserAgentProvider))
 
             // if (preferences.verboseLogging().get()) {

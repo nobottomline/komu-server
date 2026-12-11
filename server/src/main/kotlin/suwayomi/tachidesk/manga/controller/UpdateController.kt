@@ -8,6 +8,7 @@ import suwayomi.tachidesk.manga.impl.Category
 import suwayomi.tachidesk.manga.impl.Chapter
 import suwayomi.tachidesk.manga.impl.update.IUpdater
 import suwayomi.tachidesk.manga.impl.update.LibraryUpdateStarted
+import suwayomi.tachidesk.manga.impl.update.LibraryUpdateStopped
 import suwayomi.tachidesk.manga.impl.update.UpdateStatus
 import suwayomi.tachidesk.manga.impl.update.UpdaterSocket
 import suwayomi.tachidesk.manga.model.dataclass.RecentChaptersPage
@@ -140,26 +141,28 @@ object UpdateController {
 
     val reset =
         handler(
+            // Komu: optional; a stop naming a run that is no longer current changes nothing.
+            formParam<String?>("runId"),
             documentWith = {
                 withOperation {
                     summary("Updater reset")
                     description("Stops and resets the Updater")
                 }
             },
-            behaviorOf = { ctx ->
+            behaviorOf = { ctx, runId ->
                 ctx.getAttribute(Attribute.TachideskUser).requireUser()
                 val updater = Injekt.get<IUpdater>()
                 logger.info { "Resetting Updater" }
                 ctx.future {
                     future {
-                        updater.reset()
+                        updater.stopLibraryUpdate(runId)
                     }.thenApply {
-                        ctx.status(HttpStatus.OK)
+                        ctx.json(it)
                     }
                 }
             },
             withResults = {
-                httpCode(HttpStatus.OK)
+                json<LibraryUpdateStopped>(HttpStatus.OK)
             },
         )
 }

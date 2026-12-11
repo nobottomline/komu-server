@@ -25,8 +25,10 @@ import io.github.oshai.kotlinlogging.KLogger
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.reactivecircus.cache4k.Cache
 import io.javalin.http.HttpStatus
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.CacheControl
 import okhttp3.Response
 import org.jetbrains.exposed.v1.core.ResultRow
@@ -188,7 +190,19 @@ object Manga {
         }
     }
 
+    /**
+     * Komu: the write runs to its end once started. A cancellation that
+     * arrives meanwhile (a stopped library update) takes effect after it, so
+     * a download folder renamed for a new title is never left behind by a
+     * rolled-back row.
+     */
     suspend fun updateMangaDatabase(
+        mangaEntry: ResultRow,
+        source: Source,
+        sManga: SManga,
+    ): SManga = withContext(NonCancellable) { writeMangaDatabase(mangaEntry, source, sManga) }
+
+    private suspend fun writeMangaDatabase(
         mangaEntry: ResultRow,
         source: Source,
         sManga: SManga,

@@ -11,7 +11,11 @@ import suwayomi.tachidesk.manga.model.dataclass.MangaDataClass
  * - [runId] identifies one library update request (returned by
  *   `POST update/fetch`); `null` before any run since the server started.
  * - [runState] is that run's state; COMPLETED, CANCELLED and FAILED are
- *   terminal and are always delivered in an emission.
+ *   terminal and are always delivered in an emission. A stop makes an
+ *   active run CANCELLING at once (its work is being cancelled; `running`
+ *   stays true) and CANCELLED once every coroutine of the run has exited,
+ *   so CANCELLED means the run does no more work. Clients that predate
+ *   CANCELLING read it as an unknown, non-terminal state.
  * - [sequence] increases by one with every status emission (WebSocket and
  *   `update/summary` carry the value of the latest emission). A snapshot
  *   (on connect, on request) repeats the latest emission's sequence, so a
@@ -23,6 +27,7 @@ enum class UpdateRunState {
     QUEUED,
     RUNNING,
     COMPLETED,
+    CANCELLING,
     CANCELLED,
     FAILED,
     ;
@@ -33,6 +38,17 @@ enum class UpdateRunState {
 /** Komu (additive): the response of `POST update/fetch`. */
 data class LibraryUpdateStarted(
     val runId: String,
+)
+
+/**
+ * Komu (additive): the response of `POST update/reset`: the current run and
+ * its state after the stop. A stop of an active run leaves it CANCELLING; a
+ * stop naming a run that is no longer current, or one that already ended,
+ * changes nothing and reports the run that is current.
+ */
+data class LibraryUpdateStopped(
+    val runId: String?,
+    val runState: UpdateRunState?,
 )
 
 data class UpdateStatus(

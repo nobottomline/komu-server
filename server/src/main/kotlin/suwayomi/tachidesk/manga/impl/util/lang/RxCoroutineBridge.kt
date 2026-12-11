@@ -7,12 +7,10 @@ package suwayomi.tachidesk.manga.impl.util.lang
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.suspendCancellableCoroutine
 import rx.Observable
 import rx.Subscriber
-import rx.Subscription
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -24,41 +22,44 @@ suspend fun <T> Observable<T>.awaitSingle(): T = single().awaitOne()
 @OptIn(InternalCoroutinesApi::class)
 private suspend fun <T> Observable<T>.awaitOne(): T =
     suspendCancellableCoroutine { cont ->
-        cont.unsubscribeOnCancellation(
-            subscribe(
-                object : Subscriber<T>() {
-                    override fun onStart() {
-                        request(1)
-                    }
+        val subscriber =
+            object : Subscriber<T>() {
+                override fun onStart() {
+                    request(1)
+                }
 
-                    override fun onNext(t: T) {
-                        cont.resume(t)
-                    }
+                override fun onNext(t: T) {
+                    cont.resume(t)
+                }
 
-                    override fun onCompleted() {
-                        if (cont.isActive) {
-                            cont.resumeWithException(
-                                IllegalStateException(
-                                    "Should have invoked onNext",
-                                ),
-                            )
-                        }
+                override fun onCompleted() {
+                    if (cont.isActive) {
+                        cont.resumeWithException(
+                            IllegalStateException(
+                                "Should have invoked onNext",
+                            ),
+                        )
                     }
+                }
 
-                    override fun onError(e: Throwable) {
+                override fun onError(e: Throwable) {
                     /*
                      * Rx1 observable throws NoSuchElementException if cancellation happened before
                      * element emission. To mitigate this we try to atomically resume continuation with exception:
                      * if resume failed, then we know that continuation successfully cancelled itself
                      */
-                        val token = cont.tryResumeWithException(e)
-                        if (token != null) {
-                            cont.completeResume(token)
-                        }
+                    val token = cont.tryResumeWithException(e)
+                    if (token != null) {
+                        cont.completeResume(token)
                     }
-                },
-            ),
-        )
+                }
+            }
+        // Komu: cancellation is registered before subscribing. A source such
+        // as the default `HttpSource` does all of its work inside `subscribe`
+        // (`Call.execute()`, the body read and the parse), so a handler
+        // registered on the subscription `subscribe` returns would only exist
+        // once that work had finished. Unsubscribing the subscriber reaches
+        // every subscription added to it, including `Call.cancel()`.
+        cont.invokeOnCancellation { subscriber.unsubscribe() }
+        subscribe(subscriber)
     }
-
-private fun <T> CancellableContinuation<T>.unsubscribeOnCancellation(sub: Subscription) = invokeOnCancellation { sub.unsubscribe() }
