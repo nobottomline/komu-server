@@ -732,9 +732,13 @@ class Updater : IUpdater {
                     }
 
                     // Still stopping: its titles stay; only work queued outside it goes.
-                    runState == UpdateRunState.CANCELLING -> cancelQueueLocked()
+                    runState == UpdateRunState.CANCELLING -> {
+                        cancelQueueLocked()
+                    }
 
-                    else -> clearQueue()
+                    else -> {
+                        clearQueue()
+                    }
                 }
                 Stop(current, active, work, LibraryUpdateStopped(current, runState))
             }
