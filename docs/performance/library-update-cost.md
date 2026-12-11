@@ -30,8 +30,9 @@ HTTP call:
   to the job set by `withCancellableCalls` on the calling thread; the job's
   cancellation cancels the call. Outside `withCancellableCalls`, and on
   OkHttp's dispatcher threads, it only proceeds. The updater runs each title
-  inside `withCancellableCalls`, so the bound job is per title and its
-  handles are released when the title ends.
+  inside `withCancellableCalls`, so the bound job is per title. A binding
+  cancels only on cancellation and ends when its call fails or the body
+  is closed or read to the end (at the latest when the title ends).
 
 OkHttp's `Call.cancel()` aborts the connect, the wait for headers and the
 body read. Parsing a body already in memory (Jsoup, JSON) is not
@@ -64,7 +65,12 @@ returns `{runId, runState}` of the current run after the stop.
 An active run becomes `CANCELLING` under the run lock: no job starts after
 this and every queued and running job is cancelled. The status published at
 once carries `CANCELLING`, `running: true` and the titles as they were at the
-stop. `CANCELLED` is published when every coroutine the stop cancelled (the
+stop. Every later status of that run (`CANCELLING`, then `CANCELLED` with
+`running: false`) repeats those titles until a newer run or queue replaces
+them; GraphQL's running state agrees. Publication checks the run, takes the
+snapshot and emits under the run lock, and a job records its status only
+together with its ownership check, so no stale status of a stopped run is
+published after it. `CANCELLED` is published when every coroutine the stop cancelled (the
 start coroutine and every source worker) has completed. `CANCELLED` therefore
 means no work of the run is left; `CANCELLING` means the stop was accepted.
 If a newer run starts before the drain ends, the stopped run publishes
@@ -112,6 +118,11 @@ Follow-up: a separate update limit, so a lower update limit does not also
 slow downloads.
 
 ## Follow-ups
+
+- **FlareSolverr.** With FlareSolverr enabled (off by default, not used on
+  iOS) a stop cancels the source call but not the solver request
+  (`CloudflareInterceptor`'s `runBlocking` and shared `future.get()`), so
+  the run stays `CANCELLING` until the solver answers or times out.
 
 - **Compact status frames.** Every status frame still serializes the whole
   run (`mangaStatusMap` with every title) about once a second. The `updates`
