@@ -118,7 +118,12 @@ class SourceCallCancellationTest {
         val update =
             scope.launch {
                 withCancellableCalls {
-                    val body = client.newCall(GET(server.baseUrl + "/stall-body")).awaitSuccess().body.source()
+                    val body =
+                        client
+                            .newCall(GET(server.baseUrl + "/stall-body"))
+                            .awaitSuccess()
+                            .body
+                            .source()
                     body.require(1) // the first bytes of the body have arrived
                     reading.countDown()
                     body.readUtf8()

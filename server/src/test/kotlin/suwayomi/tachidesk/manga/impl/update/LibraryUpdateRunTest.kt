@@ -136,7 +136,11 @@ class LibraryUpdateRunTest : ApplicationTest() {
         waitFor { frames.any { it.runId == runId && it.runState?.isTerminal == true } }
         val terminal = frames.first { it.runId == runId && it.runState?.isTerminal == true }
         assertEquals(UpdateRunState.CANCELLED, terminal.runState)
-        assertEquals(listOf("Stop fixture"), terminal.mangaStatusMap.values.flatten().map { it.title }, "the title it had")
+        val titles =
+            terminal.mangaStatusMap.values
+                .flatten()
+                .map { it.title }
+        assertEquals(listOf("Stop fixture"), titles, "the title it had")
         // A queued start that the stop overtook must not revive the run or
         // check its titles.
         Thread.sleep(1_500)
