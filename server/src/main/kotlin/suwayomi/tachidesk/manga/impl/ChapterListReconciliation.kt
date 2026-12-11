@@ -11,9 +11,11 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import org.jetbrains.exposed.v1.core.Column
+import suwayomi.tachidesk.graphql.types.DatabaseType
 import suwayomi.tachidesk.manga.model.dataclass.ChapterDataClass
 import suwayomi.tachidesk.manga.model.table.ChapterTable
 import suwayomi.tachidesk.manga.model.table.columns.TruncatingVarCharColumn
+import suwayomi.tachidesk.server.serverConfig
 import kotlin.math.max
 
 /**
@@ -101,9 +103,10 @@ internal fun planChapterList(
 /**
  * Komu: the columns a chapter list update writes to a stored chapter, as the
  * database stores them (a name or scanlator longer than its column is
- * truncated; `memo` as its JSON text, key order included; a chapter number
- * of -0.0 as 0.0, which is what H2 keeps). Equal values mean the update
- * would rewrite the row unchanged, so it is skipped.
+ * truncated; `memo` as its JSON text, key order included; on H2, a chapter
+ * number of -0.0 as the 0.0 it keeps, while PostgreSQL keeps the sign).
+ * Equal values mean the update would rewrite the row unchanged, so it is
+ * skipped.
  */
 internal data class ChapterListColumns(
     val name: String,
@@ -117,8 +120,9 @@ internal data class ChapterListColumns(
     val pageCount: Int,
 ) {
     companion object {
-        /** H2 keeps -0.0 as 0.0. */
-        private fun storedFloat(value: Float): Float = if (value == 0f) 0f else value
+        /** H2 keeps -0.0 as 0.0; PostgreSQL keeps it. */
+        private fun storedFloat(value: Float): Float =
+            if (value == 0f && serverConfig.databaseType.value == DatabaseType.H2) 0f else value
 
         /** The JSON text the memo column stores. */
         private fun memoText(memo: JsonObject): String = if (memo.isEmpty()) "{}" else Json.encodeToString(memo)

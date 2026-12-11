@@ -50,9 +50,9 @@ commit. The database writes of a title (the manga row, the chapter list and
 the auto-download enqueue that depends on it) run under `NonCancellable`:
 both can rename download folders before their rows commit, and a cancellation
 landing between the rename and the commit used to roll the rows back while
-the folders stayed renamed. Extension code they need (the manga's URL, the
-source's name for a download folder) runs before them, and only when a
-folder may actually move. A stop therefore waits for at most one commit per
+the folders stayed renamed. Extension code they need (the manga's fields and
+URL, the source's name for a download folder) runs before them, with the
+source this fetch used. A stop therefore waits for at most one commit per
 running title.
 
 ### Run state and the stop contract
@@ -92,17 +92,20 @@ The status model behind it:
   start's, the last job's) carries a precondition checked there: its run
   and phase are still current, and `CANCELLED` is entered in it. A late
   publication can therefore never move a run back or land on a newer run.
-  A job records its status delta only together with its ownership check,
-  and deltas waiting for a slow GraphQL subscriber are never merged across
-  runs.
+  A job records its status delta only together with its ownership check.
 - **Ownership.** A stop, or a start that clears the queue, begins a new
   queue generation. Each source worker belongs to the generation its
   channel was created in and owns no job after it, so a worker that ends
   late (a result, a forced status, or a failure that escapes its job and
-  fails the worker's flow) changes nothing. The stop changes state and
-  takes the workers off under the run lock, and cancels them after it, so a
-  cancellation handler (an extension's call event listener) cannot hold
-  the updater's lock.
+  fails the worker's flow) changes nothing. A worker's flow failure fails
+  its source's remaining jobs and, if they were the last, ends the run like
+  any last result. The stop changes state and takes the workers off under
+  the run lock; it publishes `CANCELLING` and then cancels them on the
+  updater's own coroutine, so a cancellation handler (an extension's call
+  event listener) holds up neither the lock nor the stop request.
+- **GraphQL deltas.** Deltas waiting for a slow subscriber are merged only
+  within one run and queue generation; a new one replaces them, carrying
+  the full status as `initial`.
 
 Clients that predate `CANCELLING` decode it as an unknown, non-terminal state
 and keep waiting for `CANCELLED`, which arrives once the workers exit.
@@ -129,7 +132,8 @@ row was then rewritten.
   removals and missing upload dates; the url reads per fetched chapter are
   counted and bounded by a constant.
 - Only rows whose written columns change are updated
-  (`ChapterListColumns`). The download-folder check still runs for every
+  (`ChapterListColumns`, comparing values as the database stores them:
+  truncated names, the memo's JSON text, and on H2 -0.0 as 0.0). The download-folder check still runs for every
   downloaded chapter, as before. `chaptersLastFetchedAt` is still written on
   every successful fetch: it records the fetch, not a change. The sync
   triggers stamp `last_modified_at` and `version` only when their watched

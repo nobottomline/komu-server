@@ -87,10 +87,15 @@ class LibraryUpdateStopTest : ApplicationTest() {
         status.onEach { frames.add(it) }.launchIn(scope)
         waitFor { frames.isNotEmpty() }
         // The opening snapshot comes before the subscription: a publication
-        // that arrives proves the collector is subscribed.
+        // that arrives proves the collector is subscribed (one published
+        // before it would be missed, so publish until one arrives).
         val opening = frames.last().sequence
-        kotlinx.coroutines.runBlocking { updateStatus(immediate = true) }
-        waitFor { frames.any { it.sequence > opening } }
+        val deadline = System.currentTimeMillis() + 10_000
+        while (frames.none { it.sequence > opening }) {
+            check(System.currentTimeMillis() < deadline) { "the collector never subscribed" }
+            kotlinx.coroutines.runBlocking { updateStatus(immediate = true) }
+            Thread.sleep(50)
+        }
         return frames
     }
 
@@ -295,6 +300,32 @@ class LibraryUpdateStopTest : ApplicationTest() {
         val cancelled = frames.last { it.runId == runId }
         assertTrue(cancelled.mangaStatusMap[JobStatus.FAILED].isNullOrEmpty(), "nothing is marked FAILED after the stop: $cancelled")
         assertEquals(2, cancelled.titleCount())
+    }
+
+    @Test
+    fun `a worker failure on the last title ends the run`() {
+        val broken =
+            object : UpdateOnlySource() {
+                override val id = 0x5107_0005L
+                override val name = "Broken source"
+
+                override suspend fun getMangaUpdate(
+                    manga: SManga,
+                    chapters: List<SChapter>,
+                    fetchDetails: Boolean,
+                    fetchChapters: Boolean,
+                ): SMangaUpdate = throw NoClassDefFoundError("fixture")
+            }
+        val categories = category(register(broken), "Broken title")
+        val updater = Updater()
+        val frames = updater.record()
+
+        val runId = updater.startLibraryUpdate(categories, clear = true, forceAll = true)
+
+        waitFor(3_000) { frames.any { it.runId == runId && it.runState?.isTerminal == true } }
+        val terminal = frames.first { it.runId == runId && it.runState?.isTerminal == true }
+        assertEquals(UpdateRunState.COMPLETED, terminal.runState)
+        assertEquals(listOf("Broken title"), terminal.mangaStatusMap[JobStatus.FAILED]?.map { it.title })
     }
 
     @Test

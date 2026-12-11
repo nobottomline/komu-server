@@ -108,7 +108,9 @@ class Updater : IUpdater {
     // them, so a subscriber's backpressure stays with the forwarder and no
     // title's latest state is lost or reordered.
     private var pendingUpdates: UpdateUpdates? = null
-    private var pendingUpdatesRunId: String? = null
+
+    // The run and queue generation the waiting deltas belong to.
+    private var pendingUpdatesKey: Pair<String?, Long>? = null
     private val updatesPending = Channel<Unit>(Channel.CONFLATED)
 
     init {
@@ -385,7 +387,7 @@ class Updater : IUpdater {
         precondition: (() -> Boolean)? = null,
     ) {
         publishMutex.withLock {
-            val (snapshotRunId, updates) =
+            val (key, updates) =
                 synchronized(runLock) {
                     if (precondition != null && !precondition()) return
                     val snapshot = captureLocked()
@@ -407,12 +409,13 @@ class Updater : IUpdater {
                         }
                     _status.update { status }
                     statusFlow.tryEmit(status)
-                    snapshot.runId to updates
+                    val key = snapshot.runId to queueGeneration
+                    // Deltas waiting for a slow subscriber are never merged across runs or
+                    // queues: a new one replaces them with its full status.
+                    key to if (key == pendingUpdatesKey) updates else updates.copy(initial = getStatus())
                 }
-            // Deltas waiting for a slow subscriber are never merged across runs.
-            pendingUpdates =
-                pendingUpdates?.takeIf { pendingUpdatesRunId == snapshotRunId }?.then(updates) ?: updates
-            pendingUpdatesRunId = snapshotRunId
+            pendingUpdates = pendingUpdates?.takeIf { key == pendingUpdatesKey }?.then(updates) ?: updates
+            pendingUpdatesKey = key
         }
         updatesPending.trySend(Unit)
     }
@@ -469,24 +472,31 @@ class Updater : IUpdater {
 
     /**
      * Fails the source's pending and running jobs that this worker still
-     * owns. (Upstream failed every job not already failed, of any source.)
+     * owns, and ends the run if they were its last. (Upstream failed every
+     * job not already failed, of any source, and never ended the run.)
      */
     private suspend fun handleChannelUpdateFailure(
         source: String,
         generation: Long,
     ) {
-        synchronized(runLock) {
-            val failed =
-                tracker.values
-                    .filter { job ->
-                        job.manga.sourceId == source &&
-                            (job.status == JobStatus.PENDING || job.status == JobStatus.RUNNING) &&
-                            ownsLocked(job, generation)
-                    }.map { it.copy(status = JobStatus.FAILED) }
-            failed.forEach { tracker[it.manga.id] = it }
-            recordDeltas(failed)
+        val (failed, wasLastJob) =
+            synchronized(runLock) {
+                val failed =
+                    tracker.values
+                        .filter { job ->
+                            job.manga.sourceId == source &&
+                                (job.status == JobStatus.PENDING || job.status == JobStatus.RUNNING) &&
+                                ownsLocked(job, generation)
+                        }.map { it.copy(status = JobStatus.FAILED) }
+                failed.forEach { tracker[it.manga.id] = it }
+                recordDeltas(failed)
+                failed to tracker.values.none { it.status == JobStatus.PENDING || it.status == JobStatus.RUNNING }
+            }
+        if (failed.isEmpty()) {
+            updateStatus()
+            return
         }
-        updateStatus()
+        publishResult(failed.first(), generation, wasLastJob)
     }
 
     private suspend fun process(
@@ -533,6 +543,15 @@ class Updater : IUpdater {
                 tracker.values.none { it.status == JobStatus.PENDING || it.status == JobStatus.RUNNING }
             }
 
+        publishResult(job, generation, wasLastJob)
+    }
+
+    /** Publishes a job's result; the last one ends its run. */
+    private suspend fun publishResult(
+        job: UpdateJob,
+        generation: Long,
+        wasLastJob: Boolean,
+    ) {
         // in case this is the last update job, the running flag has to be true, before it gets set to false, to be able
         // to properly clear the dataloader store in UpdateType
         if (!wasLastJob) {
@@ -769,14 +788,16 @@ class Updater : IUpdater {
                 val detached = detachQueueLocked(listOfNotNull(start))
                 Stop(current, active, detached, LibraryUpdateStopped(current, runState))
             }
-        // Outside the lock: cancellation runs handlers (a call's cancel and
-        // its event listeners) that must not hold up the updater.
-        stop.detached.cancel()
         // Outside `scope`: a start right after the stop clears `scope`, and
         // the stop's statuses must still be published (while it is current).
+        // The work is cancelled there too, after CANCELLING is out, and off
+        // the caller's thread: cancellation runs handlers (a call's cancel
+        // and its event listeners) that must not hold up the stop. No job
+        // starts meanwhile: the workers already own nothing.
         notifyFlowScope.launch {
             beforeCapturedPublish?.invoke()
             publish(isRunning = null) { this@Updater.runId == stop.runId }
+            stop.detached.cancel()
             if (!stop.active) return@launch
             stop.detached.jobs.joinAll()
             publish(isRunning = null) {

@@ -80,13 +80,24 @@ private fun Job.bind(call: Call): DisposableHandle =
 
 private fun Response.releasing(binding: DisposableHandle): Response = newBuilder().body(BindingReleasingBody(body, binding)).build()
 
-/** A response body that releases [binding] once it is closed, read to the end or fails to read. */
+/**
+ * A response body that releases [binding] once it is closed, read to the end
+ * (EOF, or its known length) or fails to read; an empty one at once.
+ */
 private class BindingReleasingBody(
     private val delegate: ResponseBody,
     private val binding: DisposableHandle,
 ) : ResponseBody() {
+    private val length = delegate.contentLength()
+
+    init {
+        if (length == 0L) binding.dispose()
+    }
+
     private val source: BufferedSource by lazy {
         object : ForwardingSource(delegate.source()) {
+            private var total = 0L
+
             override fun read(
                 sink: Buffer,
                 byteCount: Long,
@@ -98,7 +109,12 @@ private class BindingReleasingBody(
                         binding.dispose()
                         throw e
                     }
-                if (read == -1L) binding.dispose()
+                if (read == -1L) {
+                    binding.dispose()
+                } else {
+                    total += read
+                    if (length in 0..total) binding.dispose()
+                }
                 return read
             }
 
@@ -111,7 +127,7 @@ private class BindingReleasingBody(
 
     override fun contentType(): MediaType? = delegate.contentType()
 
-    override fun contentLength(): Long = delegate.contentLength()
+    override fun contentLength(): Long = length
 
     override fun source(): BufferedSource = source
 }

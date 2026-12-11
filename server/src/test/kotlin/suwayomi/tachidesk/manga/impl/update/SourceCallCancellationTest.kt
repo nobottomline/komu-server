@@ -154,6 +154,29 @@ class SourceCallCancellationTest {
     }
 
     @Test
+    fun `a body read to its length is released before its owner is cancelled`() {
+        val client = client(cancellable = true)
+        val call = client.newCall(GET(server.baseUrl + "/text"))
+        val read = java.util.concurrent.CountDownLatch(1)
+        val owner =
+            scope.launch {
+                withCancellableCalls {
+                    val body = call.execute().body.source()
+                    // Exactly Content-Length bytes, no EOF read and no close: a parser that moves on.
+                    assertEquals("hello", body.readUtf8(5))
+                    read.countDown()
+                    kotlinx.coroutines.awaitCancellation()
+                }
+            }
+        assertTrue(read.await(10, TimeUnit.SECONDS))
+
+        owner.cancel()
+
+        assertNotNull(owner.joinWithin(3_000))
+        assertTrue(!call.isCanceled(), "a finished call is not cancelled with its owner")
+    }
+
+    @Test
     fun `a call in a section that must finish is not cancelled with its owner`() {
         val client = client(cancellable = true)
         val update =

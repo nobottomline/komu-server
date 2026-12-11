@@ -225,14 +225,10 @@ object Chapter {
 
         // Komu: a downloaded chapter's folder is named after the manga and its
         // source (extension code), so it is named here, from the source this
-        // fetch used, before the protected section, and only when a download
-        // folder may move.
-        val movesDownloads =
-            plan.toUpdate.any { it.stored.downloaded } ||
-                chaptersToInsert.any { inserted ->
-                    deletedDownloadedChapterByChapterNumber[inserted.chapterNumber]?.let { it.scanlator == inserted.scanlator } == true
-                }
-        val mangaDir = if (movesDownloads) mangaDirName(mangaEntry[MangaTable.title], source.toString()) else null
+        // fetch used, before the protected section, whenever the commit may
+        // touch a download: the section never resolves a source itself.
+        val touchesDownloads = plan.toUpdate.any { it.stored.downloaded } || deletedDownloadedChapterByChapterNumber.isNotEmpty()
+        val mangaDir = if (touchesDownloads) mangaDirName(mangaEntry[MangaTable.title], source.toString()) else null
         job.ensureActive()
         // Komu: the commit runs to its end once started. A stop that arrives
         // meanwhile takes effect after it, so a download folder renamed for

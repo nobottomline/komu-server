@@ -232,8 +232,20 @@ object Manga {
         // Only a renamed title moves its download folder, which needs the source's name.
         val hasChangedTitle = remoteTitle.isNotEmpty() && remoteTitle != currentTitle
         val sourceName = if (hasChangedTitle) source.toString() else ""
+        // Every field the write needs is read here: a source's getters are extension code too.
+        val fields =
+            SManga.create().apply {
+                artist = sManga.artist
+                author = sManga.author
+                description = sManga.description
+                genre = sManga.genre
+                status = sManga.status
+                thumbnail_url = sManga.thumbnail_url
+                update_strategy = sManga.update_strategy
+                memo = sManga.memo
+            }
         currentCoroutineContext().ensureActive()
-        withContext(NonCancellable + withoutCallOwner()) { writeMangaDatabase(mangaEntry, sourceName, sManga, remoteTitle, realUrl) }
+        withContext(NonCancellable + withoutCallOwner()) { writeMangaDatabase(mangaEntry, sourceName, fields, remoteTitle, realUrl) }
         return sManga
     }
 
