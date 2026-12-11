@@ -1,6 +1,7 @@
 package suwayomi.tachidesk.manga.impl
 
 import eu.kanade.tachiyomi.source.model.SChapter
+import eu.kanade.tachiyomi.source.model.SManga
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -15,6 +16,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import suwayomi.tachidesk.manga.impl.update.UpdateOnlySource
 import suwayomi.tachidesk.manga.impl.util.getChapterDownloadPath
+import suwayomi.tachidesk.manga.impl.util.getMangaDownloadDir
 import suwayomi.tachidesk.manga.impl.util.source.GetSource
 import suwayomi.tachidesk.manga.model.table.ChapterTable
 import suwayomi.tachidesk.manga.model.table.MangaTable
@@ -75,6 +77,7 @@ class ChapterListWriteTest : ApplicationTest() {
     @AfterEach
     fun cleanup() {
         Chapter.whileCommitting = null
+        Manga.whileWriting = null
         GetSource.unregisterSource(source.id)
         transaction { exec("DROP TRIGGER IF EXISTS komu_test_chapter_row_updates") }
         clearTables(ChapterTable, MangaTable)
@@ -207,6 +210,34 @@ class ChapterListWriteTest : ApplicationTest() {
         assertTrue(after.downloaded)
         val newFolder = File(runBlocking { getChapterDownloadPath(manga, after.name, after.scanlator) })
         assertTrue(File(newFolder, "001.jpg").exists(), "the download moved with the row")
+        assertTrue(!oldFolder.exists())
+        newFolder.deleteRecursively()
+    }
+
+    @Test
+    fun `a manga write cancelled half-way still renames the title and its download folder together`() {
+        val manga = createLibraryManga("Old manga title")
+        val sourceId = source.id
+        GetSource.registerSource(sourceId to source)
+        transaction { MangaTable.update({ MangaTable.id eq manga }) { it[MangaTable.sourceReference] = sourceId } }
+        val oldFolder = File(getMangaDownloadDir("Old manga title", source.toString()))
+        oldFolder.mkdirs()
+        File(oldFolder, "marker").writeText("downloads")
+
+        val entry = transaction { MangaTable.selectAll().where { MangaTable.id eq manga }.first() }
+        val fetched = SManga.create().apply { title = "New manga title" }
+        runBlocking {
+            launch {
+                val update = coroutineContext.job
+                Manga.whileWriting = { update.cancel() }
+                Manga.updateMangaDatabase(entry, source, fetched)
+            }.join()
+        }
+
+        val title = transaction { MangaTable.selectAll().where { MangaTable.id eq manga }.first()[MangaTable.title] }
+        assertEquals("New manga title", title, "the write ran to its end")
+        val newFolder = File(getMangaDownloadDir("New manga title", source.toString()))
+        assertTrue(File(newFolder, "marker").exists(), "the downloads moved with the title")
         assertTrue(!oldFolder.exists())
         newFolder.deleteRecursively()
     }

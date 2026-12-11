@@ -73,8 +73,11 @@ An active run becomes `CANCELLING` under the run lock: no job starts after
 this and every queued and running job is cancelled. `CANCELLING` is
 published at once with `running: true`. `CANCELLED` is published when every
 coroutine the stop cancelled (the start coroutine and every source worker)
-has completed, so `CANCELLED` means no work of the run is left and
-`CANCELLING` means the stop was accepted. If a newer run starts before the
+has completed, so `CANCELLED` means no coroutine of the run is left and
+`CANCELLING` means the stop was accepted. Work an extension starts on its
+own threads (an interceptor that fetches with `runBlocking` on OkHttp's
+dispatcher thread, for instance) belongs to no title and is beyond a stop;
+it ends with its own timeouts. If a newer run starts before the
 drain ends, the stopped run publishes nothing more.
 
 The status model behind it:
@@ -110,7 +113,12 @@ The status model behind it:
   sources block on I/O, and six blocked workers on a six-core phone would
   otherwise hold every default thread. The stop's coroutine and the HTTP
   handlers run on the I/O pool itself, so they reach the calls whatever the
-  blocked source work holds.
+  blocked source work holds (a view's threads are kotlinx's contract, not a
+  separately tested property: the pool's limit is fixed per process).
+- **Subscriptions.** The status stream subscribes before it reads its
+  opening snapshot and drops emissions the snapshot already covers, so a
+  client connecting while a run stops never misses `CANCELLED`. The GraphQL
+  stream's first frame is one snapshot taken under the run lock.
 - **GraphQL deltas.** Deltas waiting for a slow subscriber are merged only
   within one run and queue generation; a new one replaces them, carrying
   the full status as `initial`, and a waiting full status is brought up to

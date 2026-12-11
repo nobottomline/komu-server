@@ -310,12 +310,20 @@ object Chapter {
                 // Komu: only rows whose columns change are written; an unchanged
                 // chapter list costs no row update. The download folder check
                 // (and rename) still runs for every downloaded chapter, as before.
+                // Every match moves its download folder in order, as the batch
+                // update did; a stored chapter matched twice (see
+                // `ChapterListPlan.lastPerRow`) keeps the last match's values.
                 val rowsToUpdate =
-                    plan.rowUpdates.mapNotNull { (fetched, stored) ->
-                        val downloadPreserved = !stored.downloaded || updateChapterDownloadDir(stored, fetched, mangaDir)
-                        val columns = ChapterListColumns.updated(fetched, stored, downloadPreserved)
-                        if (columns == ChapterListColumns.stored(stored)) null else Triple(stored.id, columns, fetched.memo)
-                    }
+                    ChapterListPlan
+                        .lastPerRow(
+                            plan.toUpdate.map { (fetched, stored) ->
+                                val downloadPreserved = !stored.downloaded || updateChapterDownloadDir(stored, fetched, mangaDir)
+                                Triple(stored, ChapterListColumns.updated(fetched, stored, downloadPreserved), fetched.memo)
+                            },
+                        ) { it.first.id }
+                        .mapNotNull { (stored, columns, memo) ->
+                            if (columns == ChapterListColumns.stored(stored)) null else Triple(stored.id, columns, memo)
+                        }
                 if (rowsToUpdate.isNotEmpty()) {
                     BatchUpdateStatement(ChapterTable)
                         .apply {

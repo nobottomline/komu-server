@@ -29,12 +29,18 @@ internal class ChapterListPlan(
     val toInsert: List<ChapterDataClass>,
     val toUpdate: List<MatchedChapter>,
 ) {
-    /**
-     * One update per stored chapter: the last that matched it. A source's
-     * `prepareNewChapter` can turn two fetched urls into one stored url,
-     * and the batch update applied every match in turn, so the last won.
-     */
-    val rowUpdates: Collection<MatchedChapter> get() = toUpdate.associateBy { it.stored.id }.values
+    companion object {
+        /**
+         * One entry per row: the last for each [id], at its own position. A
+         * source's `prepareNewChapter` can turn two fetched urls into one
+         * stored url, and the batch update applied every match in turn, so
+         * the last won.
+         */
+        fun <T> lastPerRow(
+            entries: List<T>,
+            id: (T) -> Int,
+        ): List<T> = entries.asReversed().distinctBy(id).asReversed()
+    }
 }
 
 internal data class MatchedChapter(

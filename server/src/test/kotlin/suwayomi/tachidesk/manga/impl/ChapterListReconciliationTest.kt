@@ -182,9 +182,10 @@ class ChapterListReconciliationTest : ApplicationTest() {
         val first = MatchedChapter(stored.copy(name = "First match"), stored)
         val last = MatchedChapter(stored.copy(name = "Last match"), stored)
 
-        val rows = ChapterListPlan(emptyList(), listOf(first, last)).rowUpdates
+        val other = MatchedChapter(stored.copy(id = 9, name = "Other"), stored.copy(id = 9))
+        val rows = ChapterListPlan.lastPerRow(listOf(first, other, last)) { it.stored.id }
 
-        assertEquals(listOf("Last match"), rows.map { it.fetched.name }, "the batch update applied both; the last won")
+        assertEquals(listOf("Other", "Last match"), rows.map { it.fetched.name }, "the last match wins, in its own place")
     }
 
     @Test

@@ -17,15 +17,17 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.consumeAsFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
@@ -105,11 +107,31 @@ class Updater : IUpdater {
     private val statusFlow =
         MutableSharedFlow<UpdateStatus>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
+    // Komu: subscribed before the snapshot is read, so no emission falls
+    // between them (a stop's CANCELLED included); emissions the snapshot
+    // already covers are dropped.
     @Deprecated("Replaced with updates", replaceWith = ReplaceWith("updates"))
-    override val status = statusFlow.onStart { emit(_status.value) }
+    override val status: Flow<UpdateStatus> =
+        flow {
+            var latest = -1L
+            statusFlow.onSubscription { emit(_status.value) }.collect { status ->
+                if (status.sequence > latest) {
+                    latest = status.sequence
+                    emit(status)
+                }
+            }
+        }
 
     private val updatesFlow = MutableSharedFlow<UpdateUpdates>()
-    override val updates = updatesFlow.onStart { emit(getUpdates(addInitial = true)) }
+    // Komu: subscribed before the first frame is taken, which is one snapshot
+    // (the delta's and the full status's running state agree).
+    override val updates = updatesFlow.onSubscription { emit(initialUpdates()) }
+
+    private fun initialUpdates(): UpdateUpdates =
+        synchronized(runLock) {
+            val running = isRunningLocked()
+            synchronized(deltaLock) { getUpdates(running) }.copy(initial = getStatus().copy(isRunning = running))
+        }
 
     // Komu: the deltas waiting for a slow `updates` subscriber, merged in
     // publication order (guarded by `publishMutex`). One forwarder delivers
