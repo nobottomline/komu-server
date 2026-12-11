@@ -1,0 +1,145 @@
+package suwayomi.tachidesk.manga.impl
+
+/*
+ * Copyright (C) Contributors to the Suwayomi project
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+import eu.kanade.tachiyomi.source.model.SChapter
+import kotlinx.serialization.json.JsonObject
+import suwayomi.tachidesk.manga.model.dataclass.ChapterDataClass
+import kotlin.math.max
+
+/**
+ * Komu: how a fetched chapter list maps onto the stored one.
+ *
+ * - [toInsert]: fetched chapters with no stored chapter of the same url, in
+ *   the order they are inserted (oldest first, the source order reversed).
+ * - [toUpdate]: each fetched chapter with the stored chapter it updates.
+ */
+internal class ChapterListPlan(
+    val toInsert: List<ChapterDataClass>,
+    val toUpdate: List<MatchedChapter>,
+)
+
+internal data class MatchedChapter(
+    val fetched: ChapterDataClass,
+    val stored: ChapterDataClass,
+)
+
+/**
+ * Komu: matches the fetched chapters ([uniqueChapters], distinct by url, in
+ * source order, newest first) with the stored ones ([chaptersInDb]) in one
+ * pass over each list.
+ *
+ * A fetched chapter updates the first stored chapter of its url in
+ * [chaptersInDb]'s order, the rule of the linear search this replaces (the
+ * stored list can hold duplicate urls from older fetches). [checkCancelled]
+ * runs once per fetched chapter.
+ */
+internal fun planChapterList(
+    uniqueChapters: List<SChapter>,
+    chaptersInDb: List<ChapterDataClass>,
+    mangaId: Int,
+    fetchedAtSeconds: Long,
+    nowMillis: Long,
+    realUrlOf: (SChapter) -> String?,
+    checkCancelled: () -> Unit = {},
+): ChapterListPlan {
+    val storedByUrl = HashMap<String, ChapterDataClass>(chaptersInDb.size * 2)
+    chaptersInDb.forEach { storedByUrl.putIfAbsent(it.url, it) }
+
+    // Used to not set upload date of older chapters
+    // to a higher value than newer chapters
+    var maxSeenUploadDate = 0L
+    val toInsert = mutableListOf<ChapterDataClass>() // do not yet have an ID from the database
+    val toUpdate = mutableListOf<MatchedChapter>()
+
+    uniqueChapters.reversed().forEachIndexed { index, fetchedChapter ->
+        checkCancelled()
+        val chapterEntry = storedByUrl[fetchedChapter.url]
+
+        val chapterData =
+            ChapterDataClass.fromSChapter(
+                fetchedChapter,
+                chapterEntry?.id ?: 0,
+                index + 1,
+                fetchedAtSeconds,
+                mangaId,
+                realUrlOf(fetchedChapter),
+            )
+
+        if (chapterEntry == null) {
+            val newChapterData =
+                if (chapterData.uploadDate == 0L) {
+                    val altDateUpload = if (maxSeenUploadDate == 0L) nowMillis else maxSeenUploadDate
+                    chapterData.copy(uploadDate = altDateUpload)
+                } else {
+                    maxSeenUploadDate = max(maxSeenUploadDate, chapterData.uploadDate)
+                    chapterData
+                }
+            toInsert.add(newChapterData)
+        } else {
+            val newChapterData =
+                if (chapterData.uploadDate == 0L) {
+                    chapterData.copy(uploadDate = chapterEntry.uploadDate)
+                } else {
+                    chapterData
+                }
+            toUpdate.add(MatchedChapter(newChapterData, chapterEntry))
+        }
+    }
+    return ChapterListPlan(toInsert, toUpdate)
+}
+
+/**
+ * Komu: the columns a chapter list update writes to a stored chapter. Equal
+ * values mean the update would rewrite the row unchanged, so it is skipped.
+ * (Data class equality compares floats by bits, the strictest reading.)
+ */
+internal data class ChapterListColumns(
+    val name: String,
+    val uploadDate: Long,
+    val chapterNumber: Float,
+    val scanlator: String?,
+    val sourceOrder: Int,
+    val realUrl: String?,
+    val memo: JsonObject,
+    val downloaded: Boolean,
+    val pageCount: Int,
+) {
+    companion object {
+        /** What [chapter] holds now. */
+        fun stored(chapter: ChapterDataClass) =
+            ChapterListColumns(
+                name = chapter.name,
+                uploadDate = chapter.uploadDate,
+                chapterNumber = chapter.chapterNumber,
+                scanlator = chapter.scanlator,
+                sourceOrder = chapter.index,
+                realUrl = chapter.realUrl,
+                memo = chapter.memo,
+                downloaded = chapter.downloaded,
+                pageCount = chapter.pageCount,
+            )
+
+        /** What the update writes: [fetched]'s values, [stored]'s download state unless it was lost. */
+        fun updated(
+            fetched: ChapterDataClass,
+            stored: ChapterDataClass,
+            downloadPreserved: Boolean,
+        ) = ChapterListColumns(
+            name = fetched.name,
+            uploadDate = fetched.uploadDate,
+            chapterNumber = fetched.chapterNumber,
+            scanlator = fetched.scanlator,
+            sourceOrder = fetched.index,
+            realUrl = fetched.realUrl,
+            memo = fetched.memo,
+            downloaded = stored.downloaded && downloadPreserved,
+            pageCount = if (stored.downloaded && !downloadPreserved) -1 else stored.pageCount,
+        )
+    }
+}

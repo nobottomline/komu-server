@@ -15,6 +15,11 @@ import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.util.chapter.ChapterRecognition
 import eu.kanade.tachiyomi.util.chapter.ChapterSanitizer.sanitize
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import org.jetbrains.exposed.v1.core.AbstractQuery
 import org.jetbrains.exposed.v1.core.ResultRow
@@ -56,7 +61,6 @@ import suwayomi.tachidesk.manga.model.table.toDataClass
 import suwayomi.tachidesk.server.serverConfig
 import java.time.Instant
 import java.util.TreeSet
-import kotlin.math.max
 
 private fun List<ChapterDataClass>.removeDuplicates(currentChapter: ChapterDataClass): List<ChapterDataClass> =
     groupBy { it.chapterNumber }
@@ -149,7 +153,12 @@ object Chapter {
                 memo = mangaEntry[MangaTable.memo]
                 initialized = mangaEntry[MangaTable.initialized]
             }
+        // Komu: a stopped library update ends here, at a chapter boundary,
+        // instead of reconciling the rest of a long list. The commit below
+        // is never interrupted.
+        val job = currentCoroutineContext().job
         uniqueChapters.forEach { chapter ->
+            job.ensureActive()
             (source as? HttpSource)?.prepareNewChapter(chapter, sManga)
             val chapterNumber =
                 ChapterRecognition.parseChapterNumber(
@@ -163,9 +172,6 @@ object Chapter {
         }
 
         val now = Instant.now()
-        // Used to not set upload date of older chapters
-        // to a higher value than newer chapters
-        var maxSeenUploadDate = 0L
 
         val chaptersInDb =
             transaction {
@@ -179,44 +185,18 @@ object Chapter {
         // new chapters after they have been added to the database for auto downloads
         val insertedChapterIds = mutableListOf<Int>()
 
-        val chaptersToInsert = mutableListOf<ChapterDataClass>() // do not yet have an ID from the database
-        val chaptersToUpdate = mutableListOf<ChapterDataClass>()
-
-        uniqueChapters.reversed().forEachIndexed { index, fetchedChapter ->
-            val chapterEntry = chaptersInDb.find { it.url == fetchedChapter.url }
-
-            val chapterData =
-                ChapterDataClass.fromSChapter(
-                    fetchedChapter,
-                    chapterEntry?.id ?: 0,
-                    index + 1,
-                    now.epochSecond,
-                    mangaEntry[MangaTable.id].value,
-                    runCatching {
-                        (source as? HttpSource)?.getChapterUrl(fetchedChapter)
-                    }.getOrNull(),
-                )
-
-            if (chapterEntry == null) {
-                val newChapterData =
-                    if (chapterData.uploadDate == 0L) {
-                        val altDateUpload = if (maxSeenUploadDate == 0L) now.toEpochMilli() else maxSeenUploadDate
-                        chapterData.copy(uploadDate = altDateUpload)
-                    } else {
-                        maxSeenUploadDate = max(maxSeenUploadDate, chapterData.uploadDate)
-                        chapterData
-                    }
-                chaptersToInsert.add(newChapterData)
-            } else {
-                val newChapterData =
-                    if (chapterData.uploadDate == 0L) {
-                        chapterData.copy(uploadDate = chapterEntry.uploadDate)
-                    } else {
-                        chapterData
-                    }
-                chaptersToUpdate.add(newChapterData)
-            }
-        }
+        // Komu: indexed by url instead of a linear search per fetched chapter.
+        val plan =
+            planChapterList(
+                uniqueChapters,
+                chaptersInDb,
+                mangaEntry[MangaTable.id].value,
+                fetchedAtSeconds = now.epochSecond,
+                nowMillis = now.toEpochMilli(),
+                realUrlOf = { runCatching { (source as? HttpSource)?.getChapterUrl(it) }.getOrNull() },
+                checkCancelled = { job.ensureActive() },
+            )
+        val chaptersToInsert = plan.toInsert
 
         val deletedChapterNumbers = TreeSet<Float>()
         val deletedReadChapterNumbers = TreeSet<Float>()
@@ -241,126 +221,129 @@ object Chapter {
                 }
             }
 
-        suspendTransaction {
-            // we got some clean up due
-            if (chaptersIdsToDelete.isNotEmpty()) {
-                DownloadManager.dequeue(chaptersIdsToDelete)
-                PageTable.deleteWhere { chapter inList chaptersIdsToDelete }
-                ChapterTable.deleteWhere { id inList chaptersIdsToDelete }
-            }
+        job.ensureActive()
+        // Komu: the commit runs to its end once started. A stop that arrives
+        // meanwhile takes effect after it, so a download folder renamed for
+        // the new chapter name is never left behind by a rolled-back row.
+        withContext(NonCancellable) {
+            suspendTransaction {
+                // we got some clean up due
+                if (chaptersIdsToDelete.isNotEmpty()) {
+                    DownloadManager.dequeue(chaptersIdsToDelete)
+                    PageTable.deleteWhere { chapter inList chaptersIdsToDelete }
+                    ChapterTable.deleteWhere { id inList chaptersIdsToDelete }
+                }
 
-            if (chaptersToInsert.isNotEmpty()) {
-                val insertedChapters =
-                    ChapterTable
-                        .batchInsert(chaptersToInsert) { chapter ->
-                            this[ChapterTable.url] = chapter.url
-                            this[ChapterTable.name] = chapter.name
-                            this[ChapterTable.date_upload] = chapter.uploadDate
-                            this[ChapterTable.chapter_number] = chapter.chapterNumber
-                            this[ChapterTable.scanlator] = chapter.scanlator
-                            this[ChapterTable.sourceOrder] = chapter.index
-                            this[ChapterTable.fetchedAt] = chapter.fetchedAt
-                            this[ChapterTable.manga] = chapter.mangaId
-                            this[ChapterTable.realUrl] = chapter.realUrl
-                            this[ChapterTable.memo] = chapter.memo
-                            this[ChapterTable.isRead] = false
-                            this[ChapterTable.isBookmarked] = false
-                            this[ChapterTable.isDownloaded] = false
-                            this[ChapterTable.lastModifiedAt] = chapter.lastModifiedAt
-                            this[ChapterTable.version] = chapter.version
-                            this[ChapterTable.pageCount] = -1
+                if (chaptersToInsert.isNotEmpty()) {
+                    val insertedChapters =
+                        ChapterTable
+                            .batchInsert(chaptersToInsert) { chapter ->
+                                this[ChapterTable.url] = chapter.url
+                                this[ChapterTable.name] = chapter.name
+                                this[ChapterTable.date_upload] = chapter.uploadDate
+                                this[ChapterTable.chapter_number] = chapter.chapterNumber
+                                this[ChapterTable.scanlator] = chapter.scanlator
+                                this[ChapterTable.sourceOrder] = chapter.index
+                                this[ChapterTable.fetchedAt] = chapter.fetchedAt
+                                this[ChapterTable.manga] = chapter.mangaId
+                                this[ChapterTable.realUrl] = chapter.realUrl
+                                this[ChapterTable.memo] = chapter.memo
+                                this[ChapterTable.isRead] = false
+                                this[ChapterTable.isBookmarked] = false
+                                this[ChapterTable.isDownloaded] = false
+                                this[ChapterTable.lastModifiedAt] = chapter.lastModifiedAt
+                                this[ChapterTable.version] = chapter.version
+                                this[ChapterTable.pageCount] = -1
 
-                            // is recognized chapter number
-                            if (chapter.chapterNumber >= 0f && chapter.chapterNumber in deletedChapterNumbers) {
-                                this[ChapterTable.isRead] = chapter.chapterNumber in deletedReadChapterNumbers
-                                this[ChapterTable.isBookmarked] = chapter.chapterNumber in deletedBookmarkedChapterNumbers
+                                // is recognized chapter number
+                                if (chapter.chapterNumber >= 0f && chapter.chapterNumber in deletedChapterNumbers) {
+                                    this[ChapterTable.isRead] = chapter.chapterNumber in deletedReadChapterNumbers
+                                    this[ChapterTable.isBookmarked] = chapter.chapterNumber in deletedBookmarkedChapterNumbers
 
-                                // Try to use the fetch date of the original entry to not pollute 'Updates' tab
-                                deletedChapterNumberDateFetchMap[chapter.chapterNumber]?.let {
-                                    this[ChapterTable.fetchedAt] = it
+                                    // Try to use the fetch date of the original entry to not pollute 'Updates' tab
+                                    deletedChapterNumberDateFetchMap[chapter.chapterNumber]?.let {
+                                        this[ChapterTable.fetchedAt] = it
+                                    }
                                 }
-                            }
-                        }.map { ChapterTable.toDataClass(it) }
+                            }.map { ChapterTable.toDataClass(it) }
 
-                insertedChapters.forEach { insertedChapterIds.add(it.id) }
+                    insertedChapters.forEach { insertedChapterIds.add(it.id) }
 
-                val chaptersToPreserveDownload =
-                    insertedChapters.filter { chapter ->
-                        val deletedChapter =
-                            deletedDownloadedChapterByChapterNumber[chapter.chapterNumber] ?: return@filter false
+                    val chaptersToPreserveDownload =
+                        insertedChapters.filter { chapter ->
+                            val deletedChapter =
+                                deletedDownloadedChapterByChapterNumber[chapter.chapterNumber] ?: return@filter false
 
-                        // For a new (unrecognized) chapter, we have to handle the existing downloads as obsolete in case the scanlator changed because we can't assume that the pages are still the same
-                        val isSameScanlator = chapter.scanlator == deletedChapter.scanlator
-                        val isPreservable = isSameScanlator && updateChapterDownloadDir(deletedChapter, chapter)
+                            // For a new (unrecognized) chapter, we have to handle the existing downloads as obsolete in case the scanlator changed because we can't assume that the pages are still the same
+                            val isSameScanlator = chapter.scanlator == deletedChapter.scanlator
+                            val isPreservable = isSameScanlator && updateChapterDownloadDir(deletedChapter, chapter)
 
-                        isPreservable
+                            isPreservable
+                        }
+
+                    if (chaptersToPreserveDownload.isNotEmpty()) {
+                        BatchUpdateStatement(ChapterTable)
+                            .apply {
+                                chaptersToPreserveDownload.forEach {
+                                    addBatch(EntityID(it.id, ChapterTable))
+
+                                    this[ChapterTable.isDownloaded] = true
+                                    this[ChapterTable.pageCount] = deletedDownloadedChapterByChapterNumber[it.chapterNumber]!!.pageCount
+                                }
+                            }.toExecutable()
+                            .execute(this@suspendTransaction)
                     }
+                }
 
-                if (chaptersToPreserveDownload.isNotEmpty()) {
+                // Komu: only rows whose columns change are written; an unchanged
+                // chapter list costs no row update. The download folder check
+                // (and rename) still runs for every downloaded chapter, as before.
+                val rowsToUpdate =
+                    plan.toUpdate.mapNotNull { (fetched, stored) ->
+                        val downloadPreserved = !stored.downloaded || updateChapterDownloadDir(stored, fetched)
+                        val columns = ChapterListColumns.updated(fetched, stored, downloadPreserved)
+                        if (columns == ChapterListColumns.stored(stored)) null else stored.id to columns
+                    }
+                if (rowsToUpdate.isNotEmpty()) {
                     BatchUpdateStatement(ChapterTable)
                         .apply {
-                            chaptersToPreserveDownload.forEach {
-                                addBatch(EntityID(it.id, ChapterTable))
+                            rowsToUpdate.forEach { (id, columns) ->
+                                addBatch(EntityID(id, ChapterTable))
 
-                                this[ChapterTable.isDownloaded] = true
-                                this[ChapterTable.pageCount] = deletedDownloadedChapterByChapterNumber[it.chapterNumber]!!.pageCount
+                                this[ChapterTable.name] = columns.name
+                                this[ChapterTable.date_upload] = columns.uploadDate
+                                this[ChapterTable.chapter_number] = columns.chapterNumber
+                                this[ChapterTable.scanlator] = columns.scanlator
+                                this[ChapterTable.sourceOrder] = columns.sourceOrder
+                                this[ChapterTable.realUrl] = columns.realUrl
+                                this[ChapterTable.memo] = columns.memo
+                                this[ChapterTable.isDownloaded] = columns.downloaded
+                                this[ChapterTable.pageCount] = columns.pageCount
                             }
                         }.toExecutable()
                         .execute(this@suspendTransaction)
                 }
-            }
 
-            if (chaptersToUpdate.isNotEmpty()) {
-                BatchUpdateStatement(ChapterTable)
-                    .apply {
-                        chaptersToUpdate.forEach {
-                            addBatch(EntityID(it.id, ChapterTable))
-
-                            val currentChapter = chaptersInDb.find { dbChapter -> dbChapter.id == it.id }!!
-
-                            this[ChapterTable.name] = it.name
-                            this[ChapterTable.date_upload] = it.uploadDate
-                            this[ChapterTable.chapter_number] = it.chapterNumber
-                            this[ChapterTable.scanlator] = it.scanlator
-                            this[ChapterTable.sourceOrder] = it.index
-                            this[ChapterTable.realUrl] = it.realUrl
-                            this[ChapterTable.memo] = it.memo
-                            this[ChapterTable.isDownloaded] = currentChapter.downloaded
-                            this[ChapterTable.pageCount] = currentChapter.pageCount
-
-                            if (!currentChapter.downloaded) {
-                                return@forEach
-                            }
-
-                            val isDownloadPreservable = updateChapterDownloadDir(currentChapter, it)
-                            if (!isDownloadPreservable) {
-                                this[ChapterTable.isDownloaded] = false
-                                this[ChapterTable.pageCount] = -1
-                            }
-                        }
-                    }.toExecutable()
-                    .execute(this@suspendTransaction)
-            }
-
-            MangaTable.update({ MangaTable.id eq mangaEntry[MangaTable.id].value }) {
-                it[chaptersLastFetchedAt] = Instant.now().epochSecond
-            }
-        }
-
-        if (mangaEntry[MangaTable.inLibrary]) {
-            // We have to query the inserted chapters to get the up-to-date data. I.e. "last_modified_at" is not returned by the insert statement, due to being set by a DB trigger
-            val insertedChapters =
-                transaction {
-                    ChapterTable.selectAll().where { ChapterTable.id inList insertedChapterIds }.map(
-                        ChapterTable::toDataClass,
-                    )
+                MangaTable.update({ MangaTable.id eq mangaEntry[MangaTable.id].value }) {
+                    it[chaptersLastFetchedAt] = Instant.now().epochSecond
                 }
-            downloadNewChapters(
-                mangaEntry[MangaTable.id].value,
-                currentLatestChapterNumber,
-                numberOfCurrentChapters,
-                insertedChapters,
-            )
+            }
+
+            if (mangaEntry[MangaTable.inLibrary]) {
+                // We have to query the inserted chapters to get the up-to-date data. I.e. "last_modified_at" is not returned by the insert statement, due to being set by a DB trigger
+                val insertedChapters =
+                    transaction {
+                        ChapterTable.selectAll().where { ChapterTable.id inList insertedChapterIds }.map(
+                            ChapterTable::toDataClass,
+                        )
+                    }
+                downloadNewChapters(
+                    mangaEntry[MangaTable.id].value,
+                    currentLatestChapterNumber,
+                    numberOfCurrentChapters,
+                    insertedChapters,
+                )
+            }
         }
 
         return uniqueChapters

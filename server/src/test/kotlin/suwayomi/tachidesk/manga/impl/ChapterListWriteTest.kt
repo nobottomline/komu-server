@@ -1,0 +1,156 @@
+package suwayomi.tachidesk.manga.impl
+
+import eu.kanade.tachiyomi.source.model.SChapter
+import kotlinx.coroutines.runBlocking
+import org.h2.tools.TriggerAdapter
+import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.jetbrains.exposed.v1.jdbc.update
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import suwayomi.tachidesk.manga.impl.update.UpdateOnlySource
+import suwayomi.tachidesk.manga.model.table.ChapterTable
+import suwayomi.tachidesk.manga.model.table.MangaTable
+import suwayomi.tachidesk.manga.model.table.toDataClass
+import suwayomi.tachidesk.test.ApplicationTest
+import suwayomi.tachidesk.test.clearTables
+import suwayomi.tachidesk.test.createLibraryManga
+import java.sql.Connection
+import java.sql.ResultSet
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+/** Counts the chapter rows an UPDATE statement writes. */
+class ChapterRowUpdateCounter : TriggerAdapter() {
+    override fun fire(
+        conn: Connection,
+        oldRow: ResultSet?,
+        newRow: ResultSet?,
+    ) {
+        rows.incrementAndGet()
+    }
+
+    companion object {
+        val rows = AtomicInteger()
+    }
+}
+
+/**
+ * Komu: a chapter list fetch writes only the stored chapters it changes, and
+ * still records the fetch on the title (`chaptersLastFetchedAt`).
+ */
+class ChapterListWriteTest : ApplicationTest() {
+    private val source =
+        object : UpdateOnlySource() {
+            override val id = 0x5107_0002L
+            override val name = "Chapter list write source"
+
+            override suspend fun getMangaUpdate(
+                manga: eu.kanade.tachiyomi.source.model.SManga,
+                chapters: List<SChapter>,
+                fetchDetails: Boolean,
+                fetchChapters: Boolean,
+            ) = throw UnsupportedOperationException()
+        }
+
+    @BeforeEach
+    fun installCounter() {
+        transaction {
+            exec(
+                "CREATE TRIGGER IF NOT EXISTS komu_test_chapter_row_updates AFTER UPDATE ON chapter FOR EACH ROW " +
+                    "CALL \"${ChapterRowUpdateCounter::class.java.name}\"",
+            )
+        }
+    }
+
+    @AfterEach
+    fun cleanup() {
+        transaction { exec("DROP TRIGGER IF EXISTS komu_test_chapter_row_updates") }
+        clearTables(ChapterTable, MangaTable)
+    }
+
+    /** The source's list, newest first: chapter `n` has url `/c/n`. */
+    private fun sourceList(
+        count: Int,
+        rename: Map<Int, String> = emptyMap(),
+    ): List<SChapter> =
+        (count downTo 1).map { n ->
+            SChapter.create().apply {
+                url = "/c/$n"
+                name = rename[n] ?: "Chapter $n"
+                chapter_number = n.toFloat()
+                date_upload = 1_700_000_000_000 + n
+            }
+        }
+
+    private fun fetch(
+        mangaId: Int,
+        chapters: List<SChapter>,
+    ): Int {
+        val entry = transaction { MangaTable.selectAll().where { MangaTable.id eq mangaId }.first() }
+        ChapterRowUpdateCounter.rows.set(0)
+        runBlocking { Chapter.updateChapterListDatabase(entry, chapters, source) }
+        return ChapterRowUpdateCounter.rows.get()
+    }
+
+    private fun lastFetched(mangaId: Int) =
+        transaction { MangaTable.selectAll().where { MangaTable.id eq mangaId }.first()[MangaTable.chaptersLastFetchedAt] }
+
+    private fun stored(mangaId: Int) =
+        transaction {
+            ChapterTable
+                .selectAll()
+                .where { ChapterTable.manga eq mangaId }
+                .orderBy(ChapterTable.sourceOrder to SortOrder.ASC)
+                .map { ChapterTable.toDataClass(it) }
+        }
+
+    @Test
+    fun `an unchanged list writes no chapter row and still records the fetch`() {
+        val manga = createLibraryManga("Unchanged list title")
+        fetch(manga, sourceList(1_000))
+        val before = stored(manga)
+        transaction { MangaTable.update({ MangaTable.id eq manga }) { it[chaptersLastFetchedAt] = 0 } }
+
+        val written = fetch(manga, sourceList(1_000))
+
+        assertEquals(0, written, "no chapter row is rewritten")
+        assertEquals(before, stored(manga))
+        assertTrue(lastFetched(manga) > 0, "the fetch is recorded on the title")
+    }
+
+    @Test
+    fun `a new chapter and a renamed chapter write only the rows that change`() {
+        val manga = createLibraryManga("Changed list title")
+        fetch(manga, sourceList(1_000))
+        val before = stored(manga).associateBy { it.url }
+
+        // Chapter 1001 is new; chapter 500 is renamed. Every source order
+        // stays (the new chapter is the newest), so only chapter 500 changes.
+        val written = fetch(manga, sourceList(1_001, rename = mapOf(500 to "Chapter 500 (fixed)")))
+
+        assertEquals(1, written)
+        val after = stored(manga).associateBy { it.url }
+        assertEquals(1_001, after.size)
+        assertEquals("Chapter 500 (fixed)", after.getValue("/c/500").name)
+        assertEquals(before.getValue("/c/500").id, after.getValue("/c/500").id)
+        assertEquals(before - "/c/500", after - "/c/500" - "/c/1001", "every other row is as it was")
+    }
+
+    @Test
+    fun `renumbering rewrites the rows whose source order moves`() {
+        val manga = createLibraryManga("Renumbered list title")
+        fetch(manga, sourceList(10))
+
+        // The source drops chapter 1: every remaining chapter's order moves down by one.
+        val written = fetch(manga, sourceList(10).dropLast(1))
+
+        assertEquals(9, written)
+        assertEquals((1..9).toList(), stored(manga).map { it.index })
+        assertEquals((2..10).map { "/c/$it" }, stored(manga).map { it.url })
+    }
+}
