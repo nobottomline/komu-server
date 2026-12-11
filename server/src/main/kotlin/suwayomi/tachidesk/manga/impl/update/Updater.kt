@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -411,8 +412,10 @@ class Updater : IUpdater {
                     statusFlow.tryEmit(status)
                     val key = snapshot.runId to queueGeneration
                     // Deltas waiting for a slow subscriber are never merged across runs or
-                    // queues: a new one replaces them with its full status.
-                    key to if (key == pendingUpdatesKey) updates else updates.copy(initial = getStatus())
+                    // queues: a new one replaces them with its full status. A full status
+                    // already waiting is brought up to this one.
+                    val fullStatus = key != pendingUpdatesKey || pendingUpdates?.initial != null
+                    key to if (fullStatus) updates.copy(initial = getStatus()) else updates
                 }
             pendingUpdates = pendingUpdates?.takeIf { key == pendingUpdatesKey }?.then(updates) ?: updates
             pendingUpdatesKey = key
@@ -518,12 +521,17 @@ class Updater : IUpdater {
             try {
                 logger.info { "Updating ${job.manga}" }
                 // Komu: a stop cancels this job, and with it the source's
-                // blocking HTTP calls (see `withCancellableCalls`).
-                withCancellableCalls {
-                    Manga.updateMangaAndChapters(
-                        job.manga.id,
-                        updateManga = serverConfig.updateMangas.value || !job.manga.initialized,
-                    )
+                // blocking HTTP calls (see `withCancellableCalls`). Sources
+                // block on I/O, so they run on the I/O pool: blocked workers
+                // never take every thread of the default pool, which the
+                // stop and the rest of the server need.
+                withContext(Dispatchers.IO) {
+                    withCancellableCalls {
+                        Manga.updateMangaAndChapters(
+                            job.manga.id,
+                            updateManga = serverConfig.updateMangas.value || !job.manga.initialized,
+                        )
+                    }
                 }
                 job.copy(status = JobStatus.COMPLETE)
             } catch (e: Exception) {
@@ -794,7 +802,9 @@ class Updater : IUpdater {
         // the caller's thread: cancellation runs handlers (a call's cancel
         // and its event listeners) that must not hold up the stop. No job
         // starts meanwhile: the workers already own nothing.
-        notifyFlowScope.launch {
+        // On the I/O pool: a stop must run even when source work holds every
+        // thread of the default pool.
+        notifyFlowScope.launch(Dispatchers.IO) {
             beforeCapturedPublish?.invoke()
             publish(isRunning = null) { this@Updater.runId == stop.runId }
             stop.detached.cancel()

@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.withContext
@@ -38,7 +39,8 @@ import kotlin.test.assertTrue
  * workers have exited.
  */
 class LibraryUpdateStopTest : ApplicationTest() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // Collectors run on the I/O pool: one test holds every default thread.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val categories = mutableListOf<Int>()
     private val sources = mutableListOf<Long>()
     private val server = StallingHttpServer()
@@ -156,6 +158,40 @@ class LibraryUpdateStopTest : ApplicationTest() {
         assertEquals(UpdateRunState.CANCELLED, later.runState)
         assertEquals(cancelled.mangaStatusMap, later.mangaStatusMap)
         assertTrue(!later.running)
+    }
+
+    @Test
+    fun `a stop reaches the source calls while blocked work holds every default thread`() {
+        val sourceId = register(StallingSource(server.baseUrl, "/stall", name = "Stalling starvation source"))
+        val categories = category(sourceId, "Starvation title")
+        val updater = Updater()
+        val frames = updater.record()
+        val runId = updater.startLibraryUpdate(categories, clear = true, forceAll = true)
+        server.awaitServed(2)
+
+        // Every default thread blocks, as six sources blocked in synchronous calls on a six-core phone would.
+        val unblock = java.util.concurrent.CountDownLatch(1)
+        val threads = Runtime.getRuntime().availableProcessors()
+        val blocked = java.util.concurrent.CountDownLatch(threads)
+        val hogs =
+            (1..threads).map {
+                CoroutineScope(Dispatchers.Default).launch {
+                    blocked.countDown()
+                    unblock.await()
+                }
+            }
+        try {
+            assertTrue(blocked.await(10, java.util.concurrent.TimeUnit.SECONDS), "the default pool is held")
+
+            updater.stopLibraryUpdate(runId)
+
+            server.awaitClosedByClient(2, 3_000)
+            waitFor(3_000) { frames.any { it.runId == runId && it.runState == UpdateRunState.CANCELLING } }
+        } finally {
+            unblock.countDown()
+            kotlinx.coroutines.runBlocking { hogs.forEach { it.join() } }
+        }
+        waitFor(3_000) { frames.any { it.runId == runId && it.runState == UpdateRunState.CANCELLED } }
     }
 
     @Test

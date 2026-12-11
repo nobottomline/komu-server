@@ -100,12 +100,18 @@ The status model behind it:
   fails the worker's flow) changes nothing. A worker's flow failure fails
   its source's remaining jobs and, if they were the last, ends the run like
   any last result. The stop changes state and takes the workers off under
-  the run lock; it publishes `CANCELLING` and then cancels them on the
-  updater's own coroutine, so a cancellation handler (an extension's call
-  event listener) holds up neither the lock nor the stop request.
+  the run lock; it publishes `CANCELLING` and then cancels them on its own
+  coroutine, so a cancellation handler (an extension's call event listener)
+  holds up neither the lock nor the stop request.
+- **Threads.** A source's work runs on the I/O pool, not the default pool:
+  sources block on I/O, and six blocked workers on a six-core phone would
+  otherwise hold every default thread. The stop's coroutine runs on the
+  I/O pool too, so it reaches the calls even while blocked work holds the
+  default pool.
 - **GraphQL deltas.** Deltas waiting for a slow subscriber are merged only
   within one run and queue generation; a new one replaces them, carrying
-  the full status as `initial`.
+  the full status as `initial`, and a waiting full status is brought up to
+  the latest publication.
 
 Clients that predate `CANCELLING` decode it as an unknown, non-terminal state
 and keep waiting for `CANCELLED`, which arrives once the workers exit.
