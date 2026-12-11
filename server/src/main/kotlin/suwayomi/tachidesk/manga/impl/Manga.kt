@@ -200,9 +200,6 @@ object Manga {
      * rolled-back row. Extension code (`getMangaUrl`, the source's name)
      * runs before it, and a cancellation that came first skips the write.
      */
-    /** Test seam: runs inside the manga write's protected section, before it writes. */
-    internal var whileWriting: (suspend () -> Unit)? = null
-
     suspend fun updateMangaDatabase(
         mangaEntry: ResultRow,
         source: Source,
@@ -248,10 +245,7 @@ object Manga {
                 memo = sManga.memo
             }
         currentCoroutineContext().ensureActive()
-        withContext(NonCancellable + withoutCallOwner()) {
-            whileWriting?.invoke()
-            writeMangaDatabase(mangaEntry, sourceName, fields, remoteTitle, realUrl)
-        }
+        withContext(NonCancellable + withoutCallOwner()) { writeMangaDatabase(mangaEntry, sourceName, fields, remoteTitle, realUrl) }
         return sManga
     }
 

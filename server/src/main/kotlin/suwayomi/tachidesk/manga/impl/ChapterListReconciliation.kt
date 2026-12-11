@@ -56,7 +56,7 @@ internal data class MatchedChapter(
  * A fetched chapter updates the first stored chapter of its url in
  * [chaptersInDb]'s order, the rule of the linear search this replaces (the
  * stored list can hold duplicate urls from older fetches). [checkCancelled]
- * runs once per fetched chapter.
+ * runs once per stored and once per fetched chapter.
  */
 internal fun planChapterList(
     uniqueChapters: List<SChapter>,
@@ -68,7 +68,10 @@ internal fun planChapterList(
     checkCancelled: () -> Unit = {},
 ): ChapterListPlan {
     val storedByUrl = HashMap<String, ChapterDataClass>(chaptersInDb.size * 2)
-    chaptersInDb.forEach { storedByUrl.putIfAbsent(it.url, it) }
+    chaptersInDb.forEach {
+        checkCancelled()
+        storedByUrl.putIfAbsent(it.url, it)
+    }
 
     // Used to not set upload date of older chapters
     // to a higher value than newer chapters

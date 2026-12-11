@@ -1,11 +1,14 @@
 package eu.kanade.tachiyomi.network.interceptor
 
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Interceptor
@@ -130,6 +133,22 @@ private class BindingReleasingBody(
     override fun contentLength(): Long = length
 
     override fun source(): BufferedSource = source
+}
+
+/**
+ * Komu: [runBlocking] whose coroutine is cancelled with the current call
+ * owner (if any), for an interceptor that waits on the caller's thread for
+ * suspend work of its own (a Cloudflare solver request, for one). A failure
+ * inside does not reach the owner.
+ */
+fun <T> runBlockingWithCallOwner(block: suspend CoroutineScope.() -> T): T {
+    val owner = callOwner.get() ?: return runBlocking(block = block)
+    val link = SupervisorJob(owner)
+    try {
+        return runBlocking(link, block)
+    } finally {
+        link.complete()
+    }
 }
 
 /**

@@ -36,6 +36,16 @@ HTTP call:
   ends). `Call.await()` binds the body it returns to the same owner, so a
   suspend source that reads the body after `awaitSuccess()` is covered too.
 
+- **Cloudflare challenges.** On iOS the Cloudflare interceptor hands a
+  challenge to the app's local solver endpoint (a FlareSolverr-compatible
+  `/v1`) and waits on the caller's thread. That wait runs with
+  `runBlockingWithCallOwner`, a child of the title's owner, so a stop
+  cancels the solver request and the wait for the shared solver lock; a
+  title waiting for another title's solver request polls its own
+  cancellation. When the requester is stopped, the titles waiting for its
+  result retry (and solve it themselves) instead of failing with its
+  cancellation.
+
 OkHttp's `Call.cancel()` aborts the connect, the wait for headers and the
 body read. It does not interrupt a system DNS lookup in progress
 (`InetAddress.getAllByName`): a worker stuck in one exits when the resolver
@@ -123,9 +133,9 @@ The status model behind it:
   taken under the run lock; every delta carries its publication's number,
   and a subscriber drops those its snapshot covers.
 - **GraphQL deltas.** Deltas waiting for a slow subscriber are merged only
-  within one run and queue generation; a new one replaces them, carrying
-  the full status as `initial`, and a waiting full status is brought up to
-  the latest publication.
+  within one run; after a stop, the jobs queued outside the run that it
+  dropped leave them too. GraphQL's status query is one snapshot under the
+  run lock.
 
 Clients that predate `CANCELLING` decode it as an unknown, non-terminal state
 and keep waiting for `CANCELLED`, which arrives once the workers exit.
@@ -151,9 +161,11 @@ row was then rewritten.
   lists of up to two thousand chapters with duplicate urls, renumbering,
   removals and missing upload dates; the url reads per fetched chapter are
   counted and bounded by a constant.
-- One update per stored chapter, the last that matched it (a source's
-  `prepareNewChapter` can turn two fetched urls into one stored url; the
-  batch update applied every match, so the last won). Only rows whose
+- One update per stored chapter, the last that matched it, at its own
+  position (a source's `prepareNewChapter` can turn two fetched urls into
+  one stored url; the batch update applied every match, so the last won,
+  but it also moved the download folder for every match and could leave it
+  where the row does not say). Only rows whose
   written columns change are updated
   (`ChapterListColumns`, comparing values as the database stores them:
   truncated names, the memo's JSON text, and on H2 -0.0 as 0.0). The download-folder check still runs for every
@@ -174,10 +186,6 @@ slow downloads.
 
 ## Follow-ups
 
-- **FlareSolverr.** With FlareSolverr enabled (off by default, not used on
-  iOS) a stop cancels the source call but not the solver request
-  (`CloudflareInterceptor`'s `runBlocking` and shared `future.get()`), so
-  the run stays `CANCELLING` until the solver answers or times out.
 - **Single-title queue.** Upstream's `addMangasToQueue` (GraphQL, and a
   library change of an uninitialized title) queues jobs outside any run
   into the same status list. A run's start drops the previous run's titles

@@ -366,6 +366,34 @@ class LibraryUpdateRunTest : ApplicationTest() {
     }
 
     @Test
+    fun `a GraphQL subscriber never receives a delta its opening snapshot covers`() {
+        val categories = category("Covered delta title")
+        val title = CategoryManga.getCategoryMangaList(categories.first().id).first()
+        val updater = Updater()
+        val held = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        updater.beforeForward = {
+            held.complete(Unit)
+            release.await()
+        }
+        // The forwarder takes this delta and holds it before emitting.
+        runBlocking { updater.updateStatus(immediate = true, mangaUpdates = listOf(UpdateJob(title, JobStatus.RUNNING))) }
+        runBlocking { held.await() }
+
+        // A subscriber arriving now gets a snapshot that already covers it.
+        val received = CopyOnWriteArrayList<UpdateUpdates>()
+        updater.updates.onEach { received.add(it) }.launchIn(scope)
+        waitFor { received.isNotEmpty() }
+        updater.beforeForward = null
+        release.complete(Unit)
+        runBlocking { updater.updateStatus(immediate = true, mangaUpdates = listOf(UpdateJob(title, JobStatus.COMPLETE))) }
+
+        waitFor { received.any { delta -> delta.mangaUpdates.any { it.status == JobStatus.COMPLETE } } }
+        val stale = received.drop(1).filter { delta -> delta.mangaUpdates.any { it.status == JobStatus.RUNNING } }
+        assertTrue(stale.isEmpty(), "no stale delta: $received")
+    }
+
+    @Test
     fun `a delta recorded while a publication takes the deltas reaches the next publication`() {
         val categories = category("Delta title")
         val title = CategoryManga.getCategoryMangaList(categories.first().id).first()

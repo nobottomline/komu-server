@@ -91,6 +91,9 @@ class Updater : IUpdater {
     // in order and the snapshot is always the last published status.
     private val publishMutex = Mutex()
 
+    /** Test seam: suspends the delta forwarder between taking deltas and emitting them. */
+    internal var beforeForward: (suspend () -> Unit)? = null
+
     /** Test seam: suspends a run as it starts, before it syncs and clears the queue. */
     internal var beforeSync: (suspend (runId: String) -> Unit)? = null
 
@@ -168,6 +171,7 @@ class Updater : IUpdater {
                     publishMutex.withLock {
                         pendingUpdates?.let { pendingUpdatesPublication to it }.also { pendingUpdates = null }
                     } ?: continue
+                beforeForward?.invoke()
                 updatesFlow.emit(next)
             }
         }
@@ -353,7 +357,10 @@ class Updater : IUpdater {
             if (addInitial == true) getStatus() else null,
         )
 
-    override fun getStatus(): UpdateUpdates =
+    // Komu: one snapshot, under the run lock (titles, counters and running agree).
+    override fun getStatus(): UpdateUpdates = synchronized(runLock) { getStatusLocked() }
+
+    private fun getStatusLocked(): UpdateUpdates =
         getStatus(
             this.updateStatusCategories[CategoryUpdateStatus.UPDATING]
                 ?.map {
@@ -460,18 +467,21 @@ class Updater : IUpdater {
                         }
                     _status.update { status }
                     statusFlow.tryEmit(status)
-                    val key = snapshot.runId to queueGeneration
-                    // Deltas waiting for a slow subscriber are never merged across runs or
-                    // queues: a new one replaces them with its full status. A full status
-                    // already waiting is brought up to this one.
-                    val fullStatus = key != pendingUpdatesKey || pendingUpdates?.initial != null
-                    Triple(
-                        key,
-                        if (fullStatus) updates.copy(initial = getStatus().copy(isRunning = running)) else updates,
-                        ++updatesPublication,
-                    )
+                    Triple(snapshot.runId to queueGeneration, updates, ++updatesPublication)
                 }
-            pendingUpdates = pendingUpdates?.takeIf { key == pendingUpdatesKey }?.then(updates) ?: updates
+            // Deltas waiting for a slow subscriber are never merged across runs;
+            // after a stop (a new queue generation) the jobs queued outside the
+            // run that it dropped leave them too.
+            val (runKey, generation) = key
+            val waiting =
+                pendingUpdates?.takeIf { pendingUpdatesKey?.first == runKey }?.let { pending ->
+                    if (pendingUpdatesKey?.second == generation) {
+                        pending
+                    } else {
+                        pending.copy(mangaUpdates = pending.mangaUpdates.filter { it.runId != null })
+                    }
+                }
+            pendingUpdates = waiting?.then(updates) ?: updates
             pendingUpdatesKey = key
             pendingUpdatesPublication = publication
         }

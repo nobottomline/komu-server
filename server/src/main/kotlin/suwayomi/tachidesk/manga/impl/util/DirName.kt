@@ -147,6 +147,7 @@ private fun updateDir(
 
     return try {
         currentDirPath.moveTo(newDirPath)
+        afterDownloadFolderMoved?.invoke()
 
         if (newDirPath.notExists()) {
             return false
@@ -176,6 +177,9 @@ private fun updateDownloadDir(
 }
 
 private val mutexByManga = ConcurrentHashMap<Int, Mutex>()
+
+/** Test seam: runs right after a download folder moved, before its row is written. */
+internal var afterDownloadFolderMoved: (() -> Unit)? = null
 
 /** Komu: [mangaDir], from [mangaDirName], avoids resolving the manga's source here. */
 suspend fun updateChapterDownloadDir(

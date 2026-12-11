@@ -38,7 +38,9 @@ import kotlin.test.assertTrue
 class SourceCallCancellationTest {
     // A cancelled source call fails its coroutine with the call's IOException
     // (the updater turns that into the cancellation); these tests expect it.
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
+    // Its own I/O threads: two parsers block at once, whatever the pool's limit.
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(8) + CoroutineExceptionHandler { _, _ -> })
     private val server = StallingHttpServer()
 
     @AfterEach

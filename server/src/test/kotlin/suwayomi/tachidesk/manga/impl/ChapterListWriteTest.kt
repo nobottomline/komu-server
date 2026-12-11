@@ -16,6 +16,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import suwayomi.tachidesk.manga.impl.update.StallingSource
 import suwayomi.tachidesk.manga.impl.update.UpdateOnlySource
+import suwayomi.tachidesk.manga.impl.util.afterDownloadFolderMoved
 import suwayomi.tachidesk.manga.impl.util.getChapterDownloadPath
 import suwayomi.tachidesk.manga.impl.util.getMangaDownloadDir
 import suwayomi.tachidesk.manga.impl.util.source.GetSource
@@ -77,8 +78,7 @@ class ChapterListWriteTest : ApplicationTest() {
 
     @AfterEach
     fun cleanup() {
-        Chapter.whileCommitting = null
-        Manga.whileWriting = null
+        afterDownloadFolderMoved = null
         GetSource.unregisterSource(source.id)
         transaction { exec("DROP TRIGGER IF EXISTS komu_test_chapter_row_updates") }
         clearTables(ChapterTable, MangaTable)
@@ -190,17 +190,18 @@ class ChapterListWriteTest : ApplicationTest() {
             }
         }
         val oldFolder = File(runBlocking { getChapterDownloadPath(manga, stored.name, stored.scanlator) })
+        File(runBlocking { getChapterDownloadPath(manga, "Chapter 2 (fixed)", stored.scanlator) }).deleteRecursively()
         oldFolder.mkdirs()
         File(oldFolder, "001.jpg").writeText("page")
 
-        // The stop arrives once the commit has begun.
+        // The stop arrives right after the download folder moved.
         val entry = transaction { MangaTable.selectAll().where { MangaTable.id eq manga }.first() }
         val renamed = sourceList(3, rename = mapOf(2 to "Chapter 2 (fixed)"))
         runBlocking {
             val job =
                 launch {
                     val update = coroutineContext.job
-                    Chapter.whileCommitting = { update.cancel() }
+                    afterDownloadFolderMoved = { update.cancel() }
                     Chapter.updateChapterListDatabase(entry, renamed, source)
                 }
             job.join()
@@ -222,6 +223,7 @@ class ChapterListWriteTest : ApplicationTest() {
         GetSource.registerSource(sourceId to source)
         transaction { MangaTable.update({ MangaTable.id eq manga }) { it[MangaTable.sourceReference] = sourceId } }
         val oldFolder = File(getMangaDownloadDir("Old manga title", source.toString()))
+        File(getMangaDownloadDir("New manga title", source.toString())).deleteRecursively()
         oldFolder.mkdirs()
         File(oldFolder, "marker").writeText("downloads")
 
@@ -230,7 +232,7 @@ class ChapterListWriteTest : ApplicationTest() {
         runBlocking {
             launch {
                 val update = coroutineContext.job
-                Manga.whileWriting = { update.cancel() }
+                afterDownloadFolderMoved = { update.cancel() }
                 Manga.updateMangaDatabase(entry, source, fetched)
             }.join()
         }
@@ -269,6 +271,9 @@ class ChapterListWriteTest : ApplicationTest() {
                 }
             }
             val entry = { transaction { MangaTable.selectAll().where { MangaTable.id eq manga }.first() } }
+            val folderOf = { name: String -> File(runBlocking { getChapterDownloadPath(manga, name, null) }) }
+            // The test root outlives runs: start without folders of an earlier one.
+            listOf("A", "B", "C").forEach { folderOf(it).deleteRecursively() }
             runBlocking { Chapter.updateChapterListDatabase(entry(), listOf(chapter("/c/b", "B"), chapter("/c/a", "A")), normalizing) }
             stored(manga).forEach { stored ->
                 transaction { ChapterTable.update({ ChapterTable.id eq stored.id }) { it[ChapterTable.isDownloaded] = true } }
@@ -285,10 +290,56 @@ class ChapterListWriteTest : ApplicationTest() {
             assertEquals("B", after.getValue("/c/a").name, "A is written with its last match")
             assertEquals("C", after.getValue("/c/b").name)
             assertTrue(after.values.all { it.downloaded }, "both downloads were preserved: $after")
-            val folderOf = { name: String -> File(runBlocking { getChapterDownloadPath(manga, name, null) }) }
             assertEquals("/c/a", File(folderOf("B"), "page").readText())
             assertEquals("/c/b", File(folderOf("C"), "page").readText())
             listOf("A", "B", "C").forEach { folderOf(it).deleteRecursively() }
+        } finally {
+            GetSource.unregisterSource(sourceId)
+        }
+    }
+
+    @Test
+    fun `a chapter matched twice ends with its download where its row says`() {
+        // Stored A, downloaded. The source lists A renamed X, then a second url that its
+        // prepareNewChapter turns into A's, named B: the row says B, so the folder must be B.
+        val normalizing =
+            object : StallingSource("https://example.invalid", "/unused", name = "Normalizing source two") {
+                override fun prepareNewChapter(
+                    chapter: SChapter,
+                    manga: SManga,
+                ) {
+                    if (chapter.url == "/c/a-alt") chapter.url = "/c/a"
+                }
+            }
+        val manga = createLibraryManga("Twice matched title")
+        val sourceId = normalizing.id
+        GetSource.registerSource(sourceId to normalizing)
+        try {
+            transaction { MangaTable.update({ MangaTable.id eq manga }) { it[MangaTable.sourceReference] = sourceId } }
+            val chapter = { url: String, name: String ->
+                SChapter.create().apply {
+                    this.url = url
+                    this.name = name
+                    chapter_number = -1f
+                }
+            }
+            val entry = { transaction { MangaTable.selectAll().where { MangaTable.id eq manga }.first() } }
+            runBlocking { Chapter.updateChapterListDatabase(entry(), listOf(chapter("/c/a", "A")), normalizing) }
+            val storedA = stored(manga).single()
+            transaction { ChapterTable.update({ ChapterTable.id eq storedA.id }) { it[ChapterTable.isDownloaded] = true } }
+            val folderOf = { name: String -> File(runBlocking { getChapterDownloadPath(manga, name, null) }) }
+            listOf("A", "B", "X").forEach { folderOf(it).deleteRecursively() }
+            folderOf("A").mkdirs()
+            File(folderOf("A"), "page").writeText("a")
+
+            runBlocking { Chapter.updateChapterListDatabase(entry(), listOf(chapter("/c/a-alt", "B"), chapter("/c/a", "X")), normalizing) }
+
+            val after = stored(manga).single()
+            assertEquals("B", after.name)
+            assertTrue(after.downloaded)
+            assertEquals("a", File(folderOf("B"), "page").readText(), "the folder is where the row says")
+            assertTrue(!folderOf("X").exists())
+            listOf("A", "B", "X").forEach { folderOf(it).deleteRecursively() }
         } finally {
             GetSource.unregisterSource(sourceId)
         }

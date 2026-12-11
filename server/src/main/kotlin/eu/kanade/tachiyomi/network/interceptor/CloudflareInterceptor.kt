@@ -6,11 +6,11 @@ import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.network.parseAs
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerialName
@@ -31,6 +31,7 @@ import java.io.IOException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.toJavaDuration
@@ -105,8 +106,9 @@ class CloudflareInterceptor(
 
             logger.debug { "Calling FlareSolverr for host $host" }
             try {
+                // Komu: cancelled with the title that asked (a stopped update).
                 val flareResponse =
-                    runBlocking {
+                    runBlockingWithCallOwner {
                         CFClearance.resolveWithFlareSolver(originalRequest, !flareResponseFallback)
                     }
 
@@ -138,6 +140,12 @@ class CloudflareInterceptor(
                         flareResponseFallback,
                     )
                 }
+            } catch (e: CancellationException) {
+                // Komu: only the requester was stopped. A request waiting for
+                // this one tries again (and resolves it itself) instead of
+                // failing with someone else's cancellation.
+                bypassRequest.complete(CFClearance.Result.CloudflareNotDetected)
+                throw IOException("Canceled", e)
             } catch (e: Exception) {
                 bypassRequest.completeExceptionally(e)
                 throw e
@@ -184,10 +192,17 @@ class CloudflareInterceptor(
     }
 
     private fun awaitInflightResult(future: CompletableFuture<CFClearance.Result>): CFClearance.Result {
+        // Komu: a title that is stopped stops waiting for another's request.
+        val owner = currentCallOwner()
         while (true) {
             try {
-                return future.get()
+                return if (owner == null) {
+                    future.get()
+                } else {
+                    future.get(OWNER_POLL_MILLIS, TimeUnit.MILLISECONDS)
+                }
             } catch (_: TimeoutException) {
+                if (owner?.isCancelled == true) throw IOException("Canceled")
                 continue
             } catch (e: ExecutionException) {
                 throw e.cause ?: e
@@ -196,6 +211,7 @@ class CloudflareInterceptor(
     }
 
     companion object {
+        private const val OWNER_POLL_MILLIS = 250L
         private val ERROR_CODES = listOf(403, 503)
         private val SERVER_CHECK = arrayOf("cloudflare-nginx", "cloudflare")
         val COOKIE_NAMES = listOf("cf_clearance")

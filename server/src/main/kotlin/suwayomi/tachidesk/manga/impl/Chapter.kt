@@ -75,9 +75,6 @@ private fun List<ChapterDataClass>.removeDuplicates(currentChapter: ChapterDataC
 object Chapter {
     private val logger = KotlinLogging.logger { }
 
-    /** Test seam: runs inside the chapter list commit's protected section, before it writes. */
-    internal var whileCommitting: (suspend () -> Unit)? = null
-
     /** get chapter list when showing a manga */
     suspend fun getChapterList(
         mangaId: Int,
@@ -186,6 +183,7 @@ object Chapter {
                     .map { ChapterTable.toDataClass(it) }
                     .toList()
             }
+        job.ensureActive()
 
         // new chapters after they have been added to the database for auto downloads
         val insertedChapterIds = mutableListOf<Int>()
@@ -214,6 +212,7 @@ object Chapter {
 
         val chaptersIdsToDelete =
             chaptersInDb.mapNotNull { dbChapter ->
+                job.ensureActive()
                 if (!chapterUrls.contains(dbChapter.url)) {
                     if (dbChapter.read) deletedReadChapterNumbers.add(dbChapter.chapterNumber)
                     if (dbChapter.bookmarked) deletedBookmarkedChapterNumbers.add(dbChapter.chapterNumber)
@@ -237,7 +236,6 @@ object Chapter {
         // meanwhile takes effect after it, so a download folder renamed for
         // the new chapter name is never left behind by a rolled-back row.
         withContext(NonCancellable + withoutCallOwner()) {
-            whileCommitting?.invoke()
             suspendTransaction {
                 // we got some clean up due
                 if (chaptersIdsToDelete.isNotEmpty()) {
@@ -310,20 +308,16 @@ object Chapter {
                 // Komu: only rows whose columns change are written; an unchanged
                 // chapter list costs no row update. The download folder check
                 // (and rename) still runs for every downloaded chapter, as before.
-                // Every match moves its download folder in order, as the batch
-                // update did; a stored chapter matched twice (see
-                // `ChapterListPlan.lastPerRow`) keeps the last match's values.
+                // A stored chapter matched twice (see `ChapterListPlan.lastPerRow`)
+                // is updated, and its download folder moved, once: with the last
+                // match, at its own position. (The batch update moved the folder
+                // for every match, so it could end where the row does not say.)
                 val rowsToUpdate =
-                    ChapterListPlan
-                        .lastPerRow(
-                            plan.toUpdate.map { (fetched, stored) ->
-                                val downloadPreserved = !stored.downloaded || updateChapterDownloadDir(stored, fetched, mangaDir)
-                                Triple(stored, ChapterListColumns.updated(fetched, stored, downloadPreserved), fetched.memo)
-                            },
-                        ) { it.first.id }
-                        .mapNotNull { (stored, columns, memo) ->
-                            if (columns == ChapterListColumns.stored(stored)) null else Triple(stored.id, columns, memo)
-                        }
+                    ChapterListPlan.lastPerRow(plan.toUpdate) { it.stored.id }.mapNotNull { (fetched, stored) ->
+                        val downloadPreserved = !stored.downloaded || updateChapterDownloadDir(stored, fetched, mangaDir)
+                        val columns = ChapterListColumns.updated(fetched, stored, downloadPreserved)
+                        if (columns == ChapterListColumns.stored(stored)) null else Triple(stored.id, columns, fetched.memo)
+                    }
                 if (rowsToUpdate.isNotEmpty()) {
                     BatchUpdateStatement(ChapterTable)
                         .apply {
