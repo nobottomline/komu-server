@@ -48,21 +48,29 @@ private suspend fun getMangaDir(mangaId: Int): String =
         getMangaDir(mangaEntry[MangaTable.title], source.toString())
     }
 
+private fun getChapterDirName(
+    title: String,
+    scanlator: String?,
+): String =
+    SafePath.buildValidFilename(
+        when {
+            scanlator != null -> "${scanlator}_$title"
+            else -> title
+        },
+    )
+
 private suspend fun getChapterDir(
     mangaId: Int,
     title: String,
     scanlator: String?,
-): String {
-    val chapterDir =
-        SafePath.buildValidFilename(
-            when {
-                scanlator != null -> "${scanlator}_$title"
-                else -> title
-            },
-        )
+): String = getMangaDir(mangaId) + "/" + getChapterDirName(title, scanlator)
 
-    return getMangaDir(mangaId) + "/" + chapterDir
-}
+/**
+ * Komu: the download folder of [mangaId] (its title and source's name),
+ * resolved before a section that must not run extension code (the source
+ * may have to be loaded to name it). See [updateChapterDownloadDir].
+ */
+suspend fun resolveMangaDir(mangaId: Int): String = getMangaDir(mangaId)
 
 private suspend fun getChapterDir(
     mangaId: Int,
@@ -166,22 +174,27 @@ private fun updateDownloadDir(
 
 private val mutexByManga = ConcurrentHashMap<Int, Mutex>()
 
+/** Komu: [mangaDir], from [resolveMangaDir], avoids resolving the manga's source here. */
 suspend fun updateChapterDownloadDir(
     oldChapter: ChapterDataClass,
     newChapter: ChapterDataClass,
+    mangaDir: String? = null,
 ): Boolean {
     if (oldChapter.mangaId != newChapter.mangaId) {
         return false
     }
 
     return mutexByManga.getOrPut(oldChapter.mangaId) { Mutex() }.withLock {
-        val currentDownloadDir = getChapterDownloadPath(oldChapter.mangaId, oldChapter.name, oldChapter.scanlator)
-        val newDownloadDir = getChapterDownloadPath(oldChapter.mangaId, newChapter.name, newChapter.scanlator)
-        val currentDownloadCbz = getChapterCbzPath(oldChapter.mangaId, oldChapter.name, oldChapter.scanlator)
-        val newDownloadCbz = getChapterCbzPath(oldChapter.mangaId, newChapter.name, newChapter.scanlator)
+        val dir = mangaDir ?: getMangaDir(oldChapter.mangaId)
+        val oldChapterDir = dir + "/" + getChapterDirName(oldChapter.name, oldChapter.scanlator)
+        val newChapterDir = dir + "/" + getChapterDirName(newChapter.name, newChapter.scanlator)
+        val currentDownloadDir = applicationDirs.mangaDownloadsRoot + "/" + oldChapterDir
+        val newDownloadDir = applicationDirs.mangaDownloadsRoot + "/" + newChapterDir
+        val currentDownloadCbz = "$currentDownloadDir.cbz"
+        val newDownloadCbz = "$newDownloadDir.cbz"
 
-        val currentCacheDir = getChapterCachePath(oldChapter.mangaId, oldChapter.name, oldChapter.scanlator)
-        val newCacheDir = getChapterCachePath(oldChapter.mangaId, newChapter.name, newChapter.scanlator)
+        val currentCacheDir = applicationDirs.tempMangaCacheRoot + "/" + oldChapterDir
+        val newCacheDir = applicationDirs.tempMangaCacheRoot + "/" + newChapterDir
 
         withIOContext {
             val dirRename = updateDownloadDir(currentDownloadDir, newDownloadDir, currentCacheDir, newCacheDir)

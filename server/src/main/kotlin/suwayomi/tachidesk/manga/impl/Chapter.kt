@@ -48,6 +48,7 @@ import org.jetbrains.exposed.v1.jdbc.update
 import suwayomi.tachidesk.manga.impl.download.DownloadManager
 import suwayomi.tachidesk.manga.impl.download.DownloadManager.EnqueueInput
 import suwayomi.tachidesk.manga.impl.track.Track
+import suwayomi.tachidesk.manga.impl.util.resolveMangaDir
 import suwayomi.tachidesk.manga.impl.util.updateChapterDownloadDir
 import suwayomi.tachidesk.manga.model.dataclass.ChapterDataClass
 import suwayomi.tachidesk.manga.model.dataclass.MangaChapterDataClass
@@ -221,6 +222,15 @@ object Chapter {
                 }
             }
 
+        // Komu: a downloaded chapter's folder is named after the manga and its
+        // source; resolving that may load the source, which is extension code,
+        // so it happens before the protected section.
+        val mangaDir =
+            if (plan.toUpdate.any { it.stored.downloaded } || deletedDownloadedChapterByChapterNumber.isNotEmpty()) {
+                resolveMangaDir(mangaEntry[MangaTable.id].value)
+            } else {
+                null
+            }
         job.ensureActive()
         // Komu: the commit runs to its end once started. A stop that arrives
         // meanwhile takes effect after it, so a download folder renamed for
@@ -276,7 +286,7 @@ object Chapter {
 
                             // For a new (unrecognized) chapter, we have to handle the existing downloads as obsolete in case the scanlator changed because we can't assume that the pages are still the same
                             val isSameScanlator = chapter.scanlator == deletedChapter.scanlator
-                            val isPreservable = isSameScanlator && updateChapterDownloadDir(deletedChapter, chapter)
+                            val isPreservable = isSameScanlator && updateChapterDownloadDir(deletedChapter, chapter, mangaDir)
 
                             isPreservable
                         }
@@ -300,7 +310,7 @@ object Chapter {
                 // (and rename) still runs for every downloaded chapter, as before.
                 val rowsToUpdate =
                     plan.toUpdate.mapNotNull { (fetched, stored) ->
-                        val downloadPreserved = !stored.downloaded || updateChapterDownloadDir(stored, fetched)
+                        val downloadPreserved = !stored.downloaded || updateChapterDownloadDir(stored, fetched, mangaDir)
                         val columns = ChapterListColumns.updated(fetched, stored, downloadPreserved)
                         if (columns == ChapterListColumns.stored(stored)) null else Triple(stored.id, columns, fetched.memo)
                     }

@@ -65,27 +65,33 @@ returns `{runId, runState}` of the current run after the stop.
   cancels a newer run.
 
 An active run becomes `CANCELLING` under the run lock: no job starts after
-this and every queued and running job is cancelled. The status published at
-once carries `CANCELLING`, `running: true` and the titles as they were at the
-stop: a stop no longer clears the run's titles, it only cancels its work,
-so every later status of that run (`CANCELLING`, then `CANCELLED` with
-`running: false`) and GraphQL's status and counters list them. "Running"
-is one rule for every API: a run that is `CANCELLING`, or a pending or
-running job that may still run (queued outside a run, or owned by a run
-that is queued or running). A publication takes the status at that moment
-under the run lock, behind a precondition checked there (the stop's run is
-still current; for `CANCELLED`, the transition itself), so a late
-publication can never move a run back. A job records its status only
-together with its ownership check, and deltas waiting for a slow GraphQL
-subscriber are never merged across runs. A run's start drops the previous
-run's titles, categories and unsent deltas under the same lock that makes
-it current. A second stop while the run is
-still `CANCELLING` (GraphQL's `updateStop` has no run id) changes nothing
-for it; a stop without a run clears the queue, as upstream's reset does. `CANCELLED` is published when every coroutine the stop cancelled (the
-start coroutine and every source worker) has completed. `CANCELLED` therefore
-means no work of the run is left; `CANCELLING` means the stop was accepted.
-If a newer run starts before the drain ends, the stopped run publishes
-nothing more, as before.
+this and every queued and running job is cancelled. `CANCELLING` is
+published at once with `running: true`. `CANCELLED` is published when every
+coroutine the stop cancelled (the start coroutine and every source worker)
+has completed, so `CANCELLED` means no work of the run is left and
+`CANCELLING` means the stop was accepted. If a newer run starts before the
+drain ends, the stopped run publishes nothing more.
+
+The status model behind it:
+
+- **Titles.** A stop cancels a run's work but keeps its titles in the
+  tracker as they were, so REST, WebSocket and GraphQL (status and
+  counters) list the same titles. A stop never erases them; only a newer
+  run's start does, under the lock that makes it current, together with
+  the previous run's categories and unsent deltas. A stop without an active
+  run (a second Stop, GraphQL's `updateStop`) only cancels the jobs queued
+  outside a run.
+- **Running.** One rule for every API: a run that is `CANCELLING`, or a
+  pending or running job that may still run (queued outside a run, or owned
+  by a run that is queued or running).
+- **Publication.** Every status is taken at the moment it is published,
+  under the run lock. A publication that belongs to a run (a stop's, a
+  start's, the last job's) carries a precondition checked there: its run
+  and phase are still current, and `CANCELLED` is entered in it. A late
+  publication can therefore never move a run back or land on a newer run.
+  A job records its status delta only together with its ownership check,
+  and deltas waiting for a slow GraphQL subscriber are never merged across
+  runs.
 
 Clients that predate `CANCELLING` decode it as an unknown, non-terminal state
 and keep waiting for `CANCELLED`, which arrives once the workers exit.

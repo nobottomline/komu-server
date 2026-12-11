@@ -43,8 +43,17 @@ class LibraryUpdateStopTest : ApplicationTest() {
     private val sources = mutableListOf<Long>()
     private val server = StallingHttpServer()
 
+    // Every held worker is released at the end, also when a test fails.
+    private val releases = mutableListOf<CompletableDeferred<Unit>>()
+
+    private fun release(): CompletableDeferred<Unit> = CompletableDeferred<Unit>().also { releases += it }
+
+    private fun <T> CompletableDeferred<T>.awaitWithin(millis: Long = 10_000): T =
+        kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeout(millis) { await() } }
+
     @AfterEach
     fun cleanup() {
+        releases.forEach { it.complete(Unit) }
         scope.cancel()
         server.close()
         sources.forEach { GetSource.unregisterSource(it) }
@@ -135,7 +144,7 @@ class LibraryUpdateStopTest : ApplicationTest() {
     @Test
     fun `CANCELLED waits for a worker that cannot be interrupted`() {
         val entered = CompletableDeferred<Unit>()
-        val release = CompletableDeferred<Unit>()
+        val release = release()
         val stubborn =
             object : UpdateOnlySource() {
                 override val id = 0x5107_0001L
@@ -157,7 +166,7 @@ class LibraryUpdateStopTest : ApplicationTest() {
         val frames = updater.record()
 
         val runId = updater.startLibraryUpdate(categories, clear = true, forceAll = true)
-        kotlinx.coroutines.runBlocking { entered.await() }
+        entered.awaitWithin()
         updater.stopLibraryUpdate(runId)
 
         waitFor { frames.any { it.runId == runId && it.runState == UpdateRunState.CANCELLING } }
@@ -183,12 +192,20 @@ class LibraryUpdateStopTest : ApplicationTest() {
                 .values
                 .sumOf { it.size }
         assertEquals(1, titles, "the stopped run keeps its title")
+
+        // Neither does a stop after CANCELLED erase it: only a newer run does.
+        val before = updater.statusDeprecated.value.sequence
+        updater.reset()
+        waitFor { updater.statusDeprecated.value.sequence > before }
+        val afterReset = updater.statusDeprecated.value
+        assertEquals(UpdateRunState.CANCELLED, afterReset.runState)
+        assertEquals(1, afterReset.mangaStatusMap.filterKeys { it != JobStatus.SKIPPED }.values.sumOf { it.size })
     }
 
     @Test
     fun `a run started while the previous one is stopping never shows its titles`() {
         val entered = CompletableDeferred<Unit>()
-        val release = CompletableDeferred<Unit>()
+        val release = release()
         val stubborn =
             object : UpdateOnlySource() {
                 override val id = 0x5107_0003L
@@ -209,7 +226,7 @@ class LibraryUpdateStopTest : ApplicationTest() {
         val updater = Updater()
         val frames = updater.record()
         val runA = updater.startLibraryUpdate(first, clear = true, forceAll = true)
-        kotlinx.coroutines.runBlocking { entered.await() }
+        entered.awaitWithin()
         updater.stopLibraryUpdate(runA)
 
         // B is held as it starts, before it clears the queue, and stopped there.
@@ -221,7 +238,7 @@ class LibraryUpdateStopTest : ApplicationTest() {
             }
         }
         val runB = updater.startLibraryUpdate(category(stubborn.id), clear = true, forceAll = true)
-        kotlinx.coroutines.runBlocking { queued.await() }
+        queued.awaitWithin()
         assertEquals(LibraryUpdateStopped(runB, UpdateRunState.CANCELLING), updater.stopLibraryUpdate(runB))
         release.complete(Unit)
 

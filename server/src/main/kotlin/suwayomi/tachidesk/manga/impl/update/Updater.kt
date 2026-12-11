@@ -509,13 +509,16 @@ class Updater : IUpdater {
 
         // in case this is the last update job, the running flag has to be true, before it gets set to false, to be able
         // to properly clear the dataloader store in UpdateType
-        updateStatus(immediate = wasLastJob, isRunning = true)
+        if (!wasLastJob) {
+            updateStatus()
+            return
+        }
+        // Komu: forced only while the job's run is still the one running.
+        publish(isRunning = true) { ownsLocked(job) }
 
-        if (wasLastJob) {
-            // Fails when a stop or a newer run came first: nothing is revived.
-            if (job.runId == null || transitionRun(job.runId, UpdateRunState.COMPLETED, UpdateRunState.RUNNING)) {
-                updateStatus(isRunning = false)
-            }
+        // Fails when a stop or a newer run came first: nothing is revived.
+        if (job.runId == null || transitionRun(job.runId, UpdateRunState.COMPLETED, UpdateRunState.RUNNING)) {
+            updateStatus()
         }
     }
 
@@ -550,8 +553,11 @@ class Updater : IUpdater {
                         throw e
                     } catch (e: Exception) {
                         logger.error(e) { "Library update $id could not start" }
-                        if (transitionRun(id, UpdateRunState.FAILED, UpdateRunState.QUEUED, UpdateRunState.RUNNING)) {
-                            updateStatus(immediate = true, isRunning = false)
+                        publish(isRunning = false) {
+                            val current =
+                                runId == id && (runState == UpdateRunState.QUEUED || runState == UpdateRunState.RUNNING)
+                            if (current) runState = UpdateRunState.FAILED
+                            current
                         }
                     }
                 }
@@ -579,7 +585,7 @@ class Updater : IUpdater {
                     if (!(runId == id && runState == UpdateRunState.QUEUED)) return
                     clearQueue()
                 }
-                updateStatus(immediate = true, isRunning = false)
+                publish(isRunning = false) { runId == id && runState == UpdateRunState.QUEUED }
             }
 
             val includeInUpdateStatusToCategoryMap = categories.groupBy { it.includeInUpdate }
@@ -669,7 +675,7 @@ class Updater : IUpdater {
             if (!queued) {
                 // In case no manga gets updated and no update job was running before, the client would never receive an info
                 // about its update request
-                updateStatus(immediate = true)
+                publish(isRunning = null) { runId == id }
                 return
             }
 
@@ -708,9 +714,9 @@ class Updater : IUpdater {
      * together with their HTTP calls, and the run's titles stay listed as
      * they were. CANCELLING is published at once, and CANCELLED once every
      * cancelled coroutine (the start and every source worker) has exited,
-     * so CANCELLED means no work of the run is left. A stop while a run is
-     * still CANCELLING changes nothing for it; a stop without a run clears
-     * the queue, as upstream's reset does.
+     * so CANCELLED means no work of the run is left. A stop never erases a
+     * run's titles (only a newer run does): without an active run it only
+     * cancels the jobs queued outside a run.
      */
     override fun stopLibraryUpdate(runId: String?): LibraryUpdateStopped {
         val stop =
@@ -725,21 +731,9 @@ class Updater : IUpdater {
                 // The start coroutine stops too: nothing is queued after this.
                 startJob?.cancel()
                 startJob = null
-                when {
-                    active -> {
-                        runState = UpdateRunState.CANCELLING
-                        cancelQueueLocked()
-                    }
-
-                    // Still stopping: its titles stay; only work queued outside it goes.
-                    runState == UpdateRunState.CANCELLING -> {
-                        cancelQueueLocked()
-                    }
-
-                    else -> {
-                        clearQueue()
-                    }
-                }
+                if (active) runState = UpdateRunState.CANCELLING
+                // A stop never erases a run's titles: only a newer run does.
+                cancelQueueLocked()
                 Stop(current, active, work, LibraryUpdateStopped(current, runState))
             }
         // Outside `scope`: a start right after the stop clears `scope`, and
