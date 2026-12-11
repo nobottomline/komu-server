@@ -147,11 +147,16 @@ slow downloads.
   title replaces its entry. Komu does not use this queue; separating it
   from the run's status would change the GraphQL contract and is left for
   an upstream-facing change.
-- **Chapter download folders.** The chapter commit still resolves the
-  manga's download folder (title and source name) inside its protected
-  section when a downloaded chapter is renamed. The source was just used
-  and is cached, so this does not load extension code in practice.
-
+- **Chapter deletion and the download queue (upstream).** The chapter
+  commit calls `DownloadManager.dequeue(chaptersIdsToDelete)`, which
+  resolves to the overload taking manga ids: a removed chapter's download
+  stays queued, and queued chapters of a manga whose id equals a removed
+  chapter's id are dropped. It should be `dequeue(EnqueueInput(chapterIds = ...))`.
+- **Rx bridge and raw responses.** `awaitSingle()` goes through Rx
+  `single()`, which drops a buffered value when unsubscribed between
+  `onNext` and `onCompleted`. No server call site awaits a raw `Response`
+  this way (they await parsed models), so nothing is leaked today; a
+  closeable-aware bridge is needed before one does.
 - **Compact status frames.** Every status frame still serializes the whole
   run (`mangaStatusMap` with every title) about once a second. The `updates`
   delta flow already exists for the GraphQL subscription; the REST/WebSocket
