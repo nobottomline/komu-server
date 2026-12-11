@@ -228,7 +228,9 @@ object Manga {
                     },
                 )
             }.getOrNull()
-        val sourceName = source.toString()
+        // Only a renamed title moves its download folder, which needs the source's name.
+        val hasChangedTitle = remoteTitle.isNotEmpty() && remoteTitle != currentTitle
+        val sourceName = if (hasChangedTitle) source.toString() else ""
         currentCoroutineContext().ensureActive()
         withContext(NonCancellable) { writeMangaDatabase(mangaEntry, sourceName, sManga, remoteTitle, realUrl) }
         return sManga

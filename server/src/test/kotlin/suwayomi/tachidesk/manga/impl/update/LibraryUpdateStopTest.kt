@@ -186,6 +186,52 @@ class LibraryUpdateStopTest : ApplicationTest() {
     }
 
     @Test
+    fun `a run started while the previous one is stopping never shows its titles`() {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val stubborn =
+            object : UpdateOnlySource() {
+                override val id = 0x5107_0003L
+                override val name = "Uninterruptible source B"
+
+                override suspend fun getMangaUpdate(
+                    manga: SManga,
+                    chapters: List<SChapter>,
+                    fetchDetails: Boolean,
+                    fetchChapters: Boolean,
+                ): SMangaUpdate {
+                    entered.complete(Unit)
+                    withContext(NonCancellable) { release.await() }
+                    return SMangaUpdate(manga, chapters)
+                }
+            }
+        val first = category(register(stubborn), "Stopping run title")
+        val updater = Updater()
+        val frames = updater.record()
+        val runA = updater.startLibraryUpdate(first, clear = true, forceAll = true)
+        kotlinx.coroutines.runBlocking { entered.await() }
+        updater.stopLibraryUpdate(runA)
+
+        // B is held as it starts, before it clears the queue, and stopped there.
+        val queued = CompletableDeferred<Unit>()
+        updater.beforeSync = { id ->
+            if (id != runA) {
+                queued.complete(Unit)
+                withContext(NonCancellable) { release.await() }
+            }
+        }
+        val runB = updater.startLibraryUpdate(category(stubborn.id), clear = true, forceAll = true)
+        kotlinx.coroutines.runBlocking { queued.await() }
+        assertEquals(LibraryUpdateStopped(runB, UpdateRunState.CANCELLING), updater.stopLibraryUpdate(runB))
+        release.complete(Unit)
+
+        waitFor(3_000) { frames.any { it.runId == runB && it.runState == UpdateRunState.CANCELLED } }
+        val ofB = frames.filter { it.runId == runB }
+        assertTrue(ofB.all { frame -> frame.mangaStatusMap.values.all { it.isEmpty() } }, "no status of B lists A's title: $ofB")
+        assertTrue(ofB.all { it.categoryStatusMap.values.all { it.isEmpty() } }, "nor A's categories")
+    }
+
+    @Test
     fun `a stop for a run that is no longer current changes nothing`() {
         val sourceId = register(StallingSource(server.baseUrl, "/stall", name = "Stalling stale-stop source"))
         val updater = Updater()

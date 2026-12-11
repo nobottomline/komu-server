@@ -77,7 +77,9 @@ under the run lock, behind a precondition checked there (the stop's run is
 still current; for `CANCELLED`, the transition itself), so a late
 publication can never move a run back. A job records its status only
 together with its ownership check, and deltas waiting for a slow GraphQL
-subscriber are never merged across runs. A second stop while the run is
+subscriber are never merged across runs. A run's start drops the previous
+run's titles, categories and unsent deltas under the same lock that makes
+it current. A second stop while the run is
 still `CANCELLING` (GraphQL's `updateStop` has no run id) changes nothing
 for it; a stop without a run clears the queue, as upstream's reset does. `CANCELLED` is published when every coroutine the stop cancelled (the
 start coroutine and every source worker) has completed. `CANCELLED` therefore
@@ -132,6 +134,13 @@ slow downloads.
   iOS) a stop cancels the source call but not the solver request
   (`CloudflareInterceptor`'s `runBlocking` and shared `future.get()`), so
   the run stays `CANCELLING` until the solver answers or times out.
+- **Single-title queue.** Upstream's `addMangasToQueue` (GraphQL, and a
+  library change of an uninitialized title) queues jobs outside any run
+  into the same status list. A run's start drops the previous run's titles
+  but keeps these jobs, and a stop cancels them; re-queuing a stopped run's
+  title replaces its entry. Komu does not use this queue; separating it
+  from the run's status would change the GraphQL contract and is left for
+  an upstream-facing change.
 - **Chapter download folders.** The chapter commit still resolves the
   manga's download folder (title and source name) inside its protected
   section when a downloaded chapter is renamed. The source was just used

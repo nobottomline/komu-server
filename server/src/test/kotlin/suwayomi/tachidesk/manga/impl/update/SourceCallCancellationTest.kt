@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
  * Komu: cancelling the coroutine that runs a source's update reaches the
@@ -117,13 +118,14 @@ class SourceCallCancellationTest {
         val update =
             scope.launch {
                 withCancellableCalls {
-                    val response = client.newCall(GET(server.baseUrl + "/stall-body")).awaitSuccess()
+                    val body = client.newCall(GET(server.baseUrl + "/stall-body")).awaitSuccess().body.source()
+                    body.require(1) // the first bytes of the body have arrived
                     reading.countDown()
-                    response.body.string()
+                    body.readUtf8()
                 }
             }
         server.awaitServed(1)
-        reading.await()
+        assertTrue(reading.await(10, TimeUnit.SECONDS), "the body read started")
         Thread.sleep(100)
 
         update.cancel()

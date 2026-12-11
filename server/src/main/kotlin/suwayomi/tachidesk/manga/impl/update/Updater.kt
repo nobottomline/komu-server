@@ -82,6 +82,9 @@ class Updater : IUpdater {
     // in order and the snapshot is always the last published status.
     private val publishMutex = Mutex()
 
+    /** Test seam: suspends a run as it starts, before it syncs and clears the queue. */
+    internal var beforeSync: (suspend (runId: String) -> Unit)? = null
+
     /** Test seam: suspends a run right before it queues its titles. */
     internal var beforeEnqueue: (suspend (runId: String) -> Unit)? = null
 
@@ -535,6 +538,10 @@ class Updater : IUpdater {
             startJob?.cancel()
             runId = id
             runState = UpdateRunState.QUEUED
+            // The previous run's titles, categories and unsent deltas leave
+            // with it, together with the ownership: none of them shows under
+            // this run, even if it is stopped before it queues its own.
+            dropOtherRunsLocked(keep = id)
             startJob =
                 startScope.launch {
                     try {
@@ -559,6 +566,7 @@ class Updater : IUpdater {
         forceAll: Boolean,
     ) {
         run {
+            beforeSync?.invoke(id)
             SyncManager.ensureSync()
 
             saveLastUpdateTimestamp()
@@ -762,6 +770,18 @@ class Updater : IUpdater {
         updateChannels.forEach { (_, channel) -> channel.cancel() }
         updateChannels.clear()
         tracker.values.removeIf { it.runId == null }
+        synchronized(deltaLock) { mangaUpdates.values.removeIf { it.runId == null } }
+    }
+
+    /** Removes what belongs to runs other than [keep] (jobs queued outside a run stay). */
+    private fun dropOtherRunsLocked(keep: String) {
+        tracker.values.removeIf { it.runId != null && it.runId != keep }
+        synchronized(deltaLock) {
+            mangaUpdates.values.removeIf { it.runId != null && it.runId != keep }
+            categoryUpdates.clear()
+        }
+        updateStatusCategories = emptyMap()
+        updateStatusSkippedMangas = emptyList()
     }
 
     /** Cancels the queued and running jobs and clears the run's state. */
