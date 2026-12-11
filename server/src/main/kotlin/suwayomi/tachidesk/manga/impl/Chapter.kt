@@ -180,10 +180,11 @@ object Chapter {
                 ChapterTable
                     .selectAll()
                     .where { ChapterTable.manga eq mangaEntry[MangaTable.id].value }
-                    .map { ChapterTable.toDataClass(it) }
-                    .toList()
+                    .map {
+                        job.ensureActive()
+                        ChapterTable.toDataClass(it)
+                    }.toList()
             }
-        job.ensureActive()
 
         // new chapters after they have been added to the database for auto downloads
         val insertedChapterIds = mutableListOf<Int>()

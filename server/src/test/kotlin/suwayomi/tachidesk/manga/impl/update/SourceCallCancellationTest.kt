@@ -3,6 +3,7 @@ package suwayomi.tachidesk.manga.impl.update
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.network.interceptor.CoroutineCallCancellationInterceptor
+import eu.kanade.tachiyomi.network.interceptor.runBlockingWithCallOwner
 import eu.kanade.tachiyomi.network.interceptor.withCancellableCalls
 import eu.kanade.tachiyomi.network.interceptor.withoutCallOwner
 import eu.kanade.tachiyomi.source.model.SManga
@@ -173,6 +174,39 @@ class SourceCallCancellationTest {
 
         assertNotNull(update.joinWithin(3_000), "the read ends within the bound")
         server.awaitClosedByClient(1, 3_000)
+    }
+
+    @Test
+    fun `an enqueued call's interceptor waits are cancelled with the owner`() {
+        // As the Cloudflare interceptor does on OkHttp's thread for an `awaitSuccess()` call:
+        // it waits for suspend work of its own with runBlockingWithCallOwner.
+        val waiting = java.util.concurrent.CountDownLatch(1)
+        val waitEnded = java.util.concurrent.CountDownLatch(1)
+        val client =
+            client(cancellable = true)
+                .newBuilder()
+                .addInterceptor { chain ->
+                    try {
+                        runBlockingWithCallOwner {
+                            waiting.countDown()
+                            kotlinx.coroutines.awaitCancellation()
+                        }
+                    } finally {
+                        waitEnded.countDown()
+                    }
+                    chain.proceed(chain.request())
+                }.build()
+        val update =
+            scope.launch {
+                withCancellableCalls { client.newCall(GET(server.baseUrl + "/text")).awaitSuccess() }
+            }
+        assertTrue(waiting.await(10, TimeUnit.SECONDS), "the interceptor waits")
+
+        update.cancel()
+
+        // The caller's coroutine ends at once either way; the interceptor's thread must end too.
+        assertTrue(waitEnded.await(3, TimeUnit.SECONDS), "the interceptor's wait ended with the owner")
+        assertNotNull(update.joinWithin(3_000))
     }
 
     @Test

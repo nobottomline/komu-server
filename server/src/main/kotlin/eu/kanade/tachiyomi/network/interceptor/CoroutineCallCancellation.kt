@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.network.interceptor
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.InternalCoroutinesApi
@@ -19,6 +20,7 @@ import okio.Buffer
 import okio.BufferedSource
 import okio.ForwardingSource
 import okio.buffer
+import java.util.concurrent.ConcurrentHashMap
 import java.io.IOException
 import kotlin.coroutines.CoroutineContext
 
@@ -47,17 +49,36 @@ private val callOwner = ThreadLocal<Job?>()
  */
 class CoroutineCallCancellationInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
-        val owner = callOwner.get() ?: return chain.proceed(chain.request())
+        val threadOwner = callOwner.get()
+        val owner = threadOwner ?: enqueuedOwners[chain.call()] ?: return chain.proceed(chain.request())
         val binding = owner.bind(chain.call())
+        // An enqueued call runs its interceptors on OkHttp's thread: the call's
+        // owner is that thread's owner while they run, so their own waits (a
+        // Cloudflare challenge) end with it too.
+        if (threadOwner == null) callOwner.set(owner)
         val response =
             try {
                 chain.proceed(chain.request())
             } catch (e: Throwable) {
                 binding.dispose()
                 throw e
+            } finally {
+                if (threadOwner == null) callOwner.remove()
             }
         return response.releasing(binding)
     }
+}
+
+/** Komu: the owners of calls enqueued by `Call.await()`, until they answer or fail. */
+private val enqueuedOwners = ConcurrentHashMap<Call, Job>()
+
+/** Komu: records [owner] for this call before it is enqueued; [releaseOwner] ends it. */
+internal fun Call.ownedBy(owner: Job?) {
+    if (owner != null) enqueuedOwners[this] = owner
+}
+
+internal fun Call.releaseOwner() {
+    enqueuedOwners.remove(this)
 }
 
 /** Komu: the owner of the blocking calls made on the current thread, if any. */
@@ -135,17 +156,26 @@ private class BindingReleasingBody(
     override fun source(): BufferedSource = source
 }
 
+/** Komu: the call's owner was cancelled (a stopped update): an interceptor's way to say so. */
+class CallOwnerCancelledException(
+    cause: Throwable,
+) : IOException("Canceled", cause)
+
 /**
  * Komu: [runBlocking] whose coroutine is cancelled with the current call
  * owner (if any), for an interceptor that waits on the caller's thread for
  * suspend work of its own (a Cloudflare solver request, for one). A failure
- * inside does not reach the owner.
+ * inside does not reach the owner. When the owner cancels it, it throws
+ * [CallOwnerCancelledException], an IOException, as interceptors must.
  */
 fun <T> runBlockingWithCallOwner(block: suspend CoroutineScope.() -> T): T {
     val owner = callOwner.get() ?: return runBlocking(block = block)
     val link = SupervisorJob(owner)
     try {
         return runBlocking(link, block)
+    } catch (e: CancellationException) {
+        if (owner.isCancelled) throw CallOwnerCancelledException(e)
+        throw e
     } finally {
         link.complete()
     }

@@ -30,7 +30,10 @@ HTTP call:
   to the job set by `withCancellableCalls` on the calling thread; the job's
   cancellation cancels the call. Outside `withCancellableCalls`, and on
   OkHttp's dispatcher threads, it only proceeds. The updater runs each title
-  inside `withCancellableCalls`, so the bound job is per title. A binding
+  inside `withCancellableCalls`, so the bound job is per title. A call a
+  title enqueues (`Call.await()`) records the title as its owner, and the
+  interceptor makes it the owner of OkHttp's thread while the call's
+  interceptors run, so their own waits end with the title too. A binding
   cancels only on cancellation and ends when its call fails or the body
   is closed, read to the end or fails to read (at the latest when the title
   ends). `Call.await()` binds the body it returns to the same owner, so a
@@ -186,6 +189,18 @@ slow downloads.
 
 ## Follow-ups
 
+- **Status frame order on a new WebSocket.** A new socket joins the
+  broadcast before its opening snapshot is sent, so a publication racing
+  the snapshot can reach it first; Komu drops the older frame by
+  `sequence`. A per-socket send queue would order them.
+- **GraphQL deltas already taken.** A delta the forwarder already took
+  (for a slow subscriber) can still carry a job a stop then dropped; the
+  subscriber sees the totals change without a row for it. Upstream's
+  subscription has no removal signal.
+- **App challenge endpoint.** When a stop closes the connection to the
+  app's `/v1` solver endpoint, the Swift task behind it keeps waiting for
+  its WebView solve (`CloudflareChallengeEndpoint.swift`); it should be
+  cancelled with its client, keeping the shared solve for others.
 - **Single-title queue.** Upstream's `addMangasToQueue` (GraphQL, and a
   library change of an uninitialized title) queues jobs outside any run
   into the same status list. A run's start drops the previous run's titles

@@ -140,12 +140,12 @@ class CloudflareInterceptor(
                         flareResponseFallback,
                     )
                 }
-            } catch (e: CancellationException) {
+            } catch (e: CallOwnerCancelledException) {
                 // Komu: only the requester was stopped. A request waiting for
                 // this one tries again (and resolves it itself) instead of
                 // failing with someone else's cancellation.
                 bypassRequest.complete(CFClearance.Result.CloudflareNotDetected)
-                throw IOException("Canceled", e)
+                throw e
             } catch (e: Exception) {
                 bypassRequest.completeExceptionally(e)
                 throw e
@@ -202,7 +202,7 @@ class CloudflareInterceptor(
                     future.get(OWNER_POLL_MILLIS, TimeUnit.MILLISECONDS)
                 }
             } catch (_: TimeoutException) {
-                if (owner?.isCancelled == true) throw IOException("Canceled")
+                if (owner?.isCancelled == true) throw CallOwnerCancelledException(CancellationException("The call's owner was cancelled"))
                 continue
             } catch (e: ExecutionException) {
                 throw e.cause ?: e

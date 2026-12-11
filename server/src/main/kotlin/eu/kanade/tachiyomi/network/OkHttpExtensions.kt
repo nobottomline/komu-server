@@ -2,6 +2,8 @@ package eu.kanade.tachiyomi.network
 
 import eu.kanade.tachiyomi.network.interceptor.bindBody
 import eu.kanade.tachiyomi.network.interceptor.currentCallOwner
+import eu.kanade.tachiyomi.network.interceptor.ownedBy
+import eu.kanade.tachiyomi.network.interceptor.releaseOwner
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.json.Json
@@ -80,9 +82,11 @@ fun Call.asObservableSuccess(): Observable<Response> {
 // Based on https://github.com/square/okhttp/blob/master/okhttp-coroutines/src/main/kotlin/okhttp3/coroutines/ExecuteAsync.kt
 // and https://github.com/gildor/kotlin-coroutines-okhttp
 private suspend fun Call.await(callStack: Array<StackTraceElement>): Response {
-    // Komu: the owner of blocking calls on this (the caller's) thread; the
-    // body read after the response arrives stays cancellable with it.
+    // Komu: the owner of blocking calls on this (the caller's) thread. The
+    // call's interceptors run on OkHttp's thread with it, and the body read
+    // after the response arrives stays cancellable with it.
     val owner = currentCallOwner()
+    ownedBy(owner)
     return suspendCancellableCoroutine { continuation ->
         continuation.invokeOnCancellation {
             try {
@@ -92,27 +96,35 @@ private suspend fun Call.await(callStack: Array<StackTraceElement>): Response {
             }
         }
 
-        this.enqueue(
-            object : Callback {
-                override fun onFailure(
-                    call: Call,
-                    e: IOException,
-                ) {
-                    if (continuation.isCancelled) return
-                    val exception = IOException(e.message, e).apply { stackTrace = callStack }
-                    continuation.resumeWithException(exception)
-                }
-
-                override fun onResponse(
-                    call: Call,
-                    response: Response,
-                ) {
-                    continuation.resume(owner?.bindBody(call, response) ?: response) { _, value, _ ->
-                        value.close()
+        try {
+            this.enqueue(
+                object : Callback {
+                    override fun onFailure(
+                        call: Call,
+                        e: IOException,
+                    ) {
+                        call.releaseOwner()
+                        if (continuation.isCancelled) return
+                        val exception = IOException(e.message, e).apply { stackTrace = callStack }
+                        continuation.resumeWithException(exception)
                     }
-                }
-            },
-        )
+
+                    override fun onResponse(
+                        call: Call,
+                        response: Response,
+                    ) {
+                        call.releaseOwner()
+                        continuation.resume(owner?.bindBody(call, response) ?: response) { _, value, _ ->
+                            value.close()
+                        }
+                    }
+                },
+            )
+        } catch (e: Throwable) {
+            // Not enqueued (already executed): no callback will release it.
+            releaseOwner()
+            throw e
+        }
     }
 }
 

@@ -12,6 +12,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
@@ -20,6 +21,9 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import suwayomi.tachidesk.manga.impl.Category
 import suwayomi.tachidesk.manga.impl.CategoryManga
+import suwayomi.tachidesk.manga.impl.Chapter
+import suwayomi.tachidesk.manga.impl.util.afterDownloadFolderMoved
+import suwayomi.tachidesk.manga.impl.util.getChapterDownloadPath
 import suwayomi.tachidesk.manga.impl.util.source.GetSource
 import suwayomi.tachidesk.manga.model.dataclass.CategoryDataClass
 import suwayomi.tachidesk.manga.model.table.CategoryMangaTable
@@ -28,6 +32,7 @@ import suwayomi.tachidesk.manga.model.table.MangaTable
 import suwayomi.tachidesk.test.ApplicationTest
 import suwayomi.tachidesk.test.clearTables
 import suwayomi.tachidesk.test.createLibraryManga
+import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -100,6 +105,8 @@ class LibraryUpdateStopTest : ApplicationTest() {
         }
         return frames
     }
+
+    private fun onlyChapter(mangaId: Int) = runBlocking { Chapter.getChapterList(mangaId) }.single()
 
     /** The titles a status lists (every job state but SKIPPED). */
     private fun UpdateStatus.titleCount(): Int =
@@ -192,6 +199,75 @@ class LibraryUpdateStopTest : ApplicationTest() {
             kotlinx.coroutines.runBlocking { hogs.forEach { it.join() } }
         }
         waitFor(3_000) { frames.any { it.runId == runId && it.runState == UpdateRunState.CANCELLED } }
+    }
+
+    @Test
+    fun `a stop during the chapter commit publishes CANCELLED only after it`() {
+        val renamed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val source =
+            object : UpdateOnlySource() {
+                override val id = 0x5107_0006L
+                override val name = "Renaming source"
+
+                override suspend fun getMangaUpdate(
+                    manga: SManga,
+                    chapters: List<SChapter>,
+                    fetchDetails: Boolean,
+                    fetchChapters: Boolean,
+                ) = SMangaUpdate(
+                    manga,
+                    listOf(
+                        SChapter.create().apply {
+                            url = "/c/1"
+                            name = if (renamed.get()) "Chapter 1 (fixed)" else "Chapter 1"
+                            chapter_number = 1f
+                        },
+                    ),
+                )
+            }
+        val categories = category(register(source), "Commit title")
+        val manga = CategoryManga.getCategoryMangaList(categories.first().id).first()
+        // The first run stores the chapter; it is then marked downloaded, with its folder.
+        val updater = Updater()
+        val frames = updater.record()
+        val first = updater.startLibraryUpdate(categories, clear = true, forceAll = true)
+        waitFor { frames.any { it.runId == first && it.runState == UpdateRunState.COMPLETED } }
+        val stored = onlyChapter(manga.id)
+        // Read, so the default update filters (unread chapters, never started) keep the title.
+        transaction {
+            ChapterTable.update({ ChapterTable.id eq stored.id }) {
+                it[ChapterTable.isDownloaded] = true
+                it[ChapterTable.isRead] = true
+                it[ChapterTable.lastReadAt] = 1_700_000_000
+            }
+        }
+        val folderOf = { name: String -> File(runBlocking { getChapterDownloadPath(manga.id, name, null) }) }
+        listOf("Chapter 1", "Chapter 1 (fixed)").forEach { folderOf(it).deleteRecursively() }
+        folderOf("Chapter 1").mkdirs()
+        File(folderOf("Chapter 1"), "page").writeText("page")
+
+        // The second run renames it; the stop comes right after the folder moved.
+        renamed.set(true)
+        var second: String? = null
+        val seenDuringCommit = java.util.concurrent.atomic.AtomicBoolean(false)
+        afterDownloadFolderMoved = {
+            updater.stopLibraryUpdate(second)
+            Thread.sleep(500)
+            seenDuringCommit.set(frames.any { it.runId == second && it.runState == UpdateRunState.CANCELLED })
+        }
+        try {
+            second = updater.startLibraryUpdate(categories, clear = true, forceAll = true)
+            waitFor { frames.any { it.runId == second && it.runState == UpdateRunState.CANCELLED } }
+        } finally {
+            afterDownloadFolderMoved = null
+        }
+
+        assertTrue(!seenDuringCommit.get(), "CANCELLED waits for the commit")
+        val after = onlyChapter(manga.id)
+        assertEquals("Chapter 1 (fixed)", after.name)
+        assertTrue(after.downloaded)
+        assertTrue(File(folderOf("Chapter 1 (fixed)"), "page").exists(), "the folder is where the row says")
+        folderOf("Chapter 1 (fixed)").deleteRecursively()
     }
 
     @Test

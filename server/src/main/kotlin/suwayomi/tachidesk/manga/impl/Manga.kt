@@ -29,6 +29,7 @@ import io.javalin.http.HttpStatus
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -118,6 +119,8 @@ object Manga {
                 memo = mangaEntry[MangaTable.memo]
                 initialized = mangaEntry[MangaTable.initialized]
             }
+        // Komu: a stopped update ends between rows, and before the source call.
+        val job = currentCoroutineContext().job
         val sChapters =
             transaction {
                 ChapterTable
@@ -125,6 +128,7 @@ object Manga {
                     .where { ChapterTable.manga eq mangaEntry[MangaTable.id] }
                     .orderBy(ChapterTable.sourceOrder to SortOrder.DESC)
                     .map {
+                        job.ensureActive()
                         SChapter.create().apply {
                             url = it[ChapterTable.url]
                             name = it[ChapterTable.name]
@@ -136,6 +140,7 @@ object Manga {
                     }
             }
 
+        job.ensureActive()
         return source.getMangaUpdate(
             sManga,
             sChapters,
