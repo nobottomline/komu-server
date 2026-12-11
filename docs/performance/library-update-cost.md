@@ -117,8 +117,11 @@ The status model behind it:
   separately tested property: the pool's limit is fixed per process).
 - **Subscriptions.** The status stream subscribes before it reads its
   opening snapshot and drops emissions the snapshot already covers, so a
-  client connecting while a run stops never misses `CANCELLED`. The GraphQL
-  stream's first frame is one snapshot taken under the run lock.
+  client connecting while a run stops never misses `CANCELLED`. The
+  WebSocket's clients come and go together with the shared subscription's
+  start and cancellation. The GraphQL stream's first frame is one snapshot
+  taken under the run lock; every delta carries its publication's number,
+  and a subscriber drops those its snapshot covers.
 - **GraphQL deltas.** Deltas waiting for a slow subscriber are merged only
   within one run and queue generation; a new one replaces them, carrying
   the full status as `initial`, and a waiting full status is brought up to

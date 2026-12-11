@@ -29,7 +29,8 @@ import kotlin.concurrent.thread
  * response head, if any, was sent) and the connections the client closed.
  */
 class StallingHttpServer : Closeable {
-    private val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
+    // IPv4 loopback explicitly: the URL below names it, whatever the JVM prefers.
+    private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     private val sockets = CopyOnWriteArrayList<Socket>()
     val accepted = AtomicInteger()
     val served = AtomicInteger()
@@ -139,7 +140,7 @@ class StallingHttpServer : Closeable {
  * started reading a body.
  */
 @Suppress("OVERRIDE_DEPRECATION")
-class StallingSource(
+open class StallingSource(
     override val baseUrl: String,
     private val path: String,
     private val nestedPath: String? = null,

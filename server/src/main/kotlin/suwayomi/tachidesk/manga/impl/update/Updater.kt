@@ -122,22 +122,40 @@ class Updater : IUpdater {
             }
         }
 
-    private val updatesFlow = MutableSharedFlow<UpdateUpdates>()
-    // Komu: subscribed before the first frame is taken, which is one snapshot
-    // (the delta's and the full status's running state agree).
-    override val updates = updatesFlow.onSubscription { emit(initialUpdates()) }
+    // Komu: each delta carries the number of the publication that made it.
+    private val updatesFlow = MutableSharedFlow<Pair<Long, UpdateUpdates>>()
 
-    private fun initialUpdates(): UpdateUpdates =
+    // Komu: subscribed before the first frame is taken, which is one snapshot
+    // (the delta's and the full status's running state agree); deltas the
+    // snapshot already covers (published up to it, still on their way) are
+    // dropped.
+    override val updates: Flow<UpdateUpdates> =
+        flow {
+            var latest = -1L
+            updatesFlow.onSubscription { emit(initialUpdates()) }.collect { (publication, delta) ->
+                if (publication > latest) {
+                    latest = publication
+                    emit(delta)
+                }
+            }
+        }
+
+    private fun initialUpdates(): Pair<Long, UpdateUpdates> =
         synchronized(runLock) {
             val running = isRunningLocked()
-            synchronized(deltaLock) { getUpdates(running) }.copy(initial = getStatus().copy(isRunning = running))
+            val snapshot = synchronized(deltaLock) { getUpdates(running) }.copy(initial = getStatus().copy(isRunning = running))
+            updatesPublication to snapshot
         }
+
+    // The number of the latest publication (guarded by `runLock`).
+    private var updatesPublication = 0L
 
     // Komu: the deltas waiting for a slow `updates` subscriber, merged in
     // publication order (guarded by `publishMutex`). One forwarder delivers
     // them, so a subscriber's backpressure stays with the forwarder and no
     // title's latest state is lost or reordered.
     private var pendingUpdates: UpdateUpdates? = null
+    private var pendingUpdatesPublication = 0L
 
     // The run and queue generation the waiting deltas belong to.
     private var pendingUpdatesKey: Pair<String?, Long>? = null
@@ -146,7 +164,10 @@ class Updater : IUpdater {
     init {
         notifyFlowScope.launch {
             for (signal in updatesPending) {
-                val next = publishMutex.withLock { pendingUpdates.also { pendingUpdates = null } } ?: continue
+                val next =
+                    publishMutex.withLock {
+                        pendingUpdates?.let { pendingUpdatesPublication to it }.also { pendingUpdates = null }
+                    } ?: continue
                 updatesFlow.emit(next)
             }
         }
@@ -417,7 +438,7 @@ class Updater : IUpdater {
         precondition: (() -> Boolean)? = null,
     ) {
         publishMutex.withLock {
-            val (key, updates) =
+            val (key, updates, publication) =
                 synchronized(runLock) {
                     if (precondition != null && !precondition()) return
                     val snapshot = captureLocked()
@@ -444,10 +465,15 @@ class Updater : IUpdater {
                     // queues: a new one replaces them with its full status. A full status
                     // already waiting is brought up to this one.
                     val fullStatus = key != pendingUpdatesKey || pendingUpdates?.initial != null
-                    key to if (fullStatus) updates.copy(initial = getStatus().copy(isRunning = running)) else updates
+                    Triple(
+                        key,
+                        if (fullStatus) updates.copy(initial = getStatus().copy(isRunning = running)) else updates,
+                        ++updatesPublication,
+                    )
                 }
             pendingUpdates = pendingUpdates?.takeIf { key == pendingUpdatesKey }?.then(updates) ?: updates
             pendingUpdatesKey = key
+            pendingUpdatesPublication = publication
         }
         updatesPending.trySend(Unit)
     }

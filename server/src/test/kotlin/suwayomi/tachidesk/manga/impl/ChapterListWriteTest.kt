@@ -14,6 +14,7 @@ import org.jetbrains.exposed.v1.jdbc.update
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import suwayomi.tachidesk.manga.impl.update.StallingSource
 import suwayomi.tachidesk.manga.impl.update.UpdateOnlySource
 import suwayomi.tachidesk.manga.impl.util.getChapterDownloadPath
 import suwayomi.tachidesk.manga.impl.util.getMangaDownloadDir
@@ -240,6 +241,57 @@ class ChapterListWriteTest : ApplicationTest() {
         assertTrue(File(newFolder, "marker").exists(), "the downloads moved with the title")
         assertTrue(!oldFolder.exists())
         newFolder.deleteRecursively()
+    }
+
+    @Test
+    fun `a chapter matched twice moves its download in the source's order, as before`() {
+        // Stored A and B, both downloaded. The source lists A (as A), B (renamed C) and a second url
+        // that its prepareNewChapter turns into A's, named B: A stays, B moves to C, then A moves to B.
+        val normalizing =
+            object : StallingSource("https://example.invalid", "/unused", name = "Normalizing source") {
+                override fun prepareNewChapter(
+                    chapter: SChapter,
+                    manga: SManga,
+                ) {
+                    if (chapter.url == "/c/a-alt") chapter.url = "/c/a"
+                }
+            }
+        val manga = createLibraryManga("Normalized title")
+        val sourceId = normalizing.id
+        GetSource.registerSource(sourceId to normalizing)
+        try {
+            transaction { MangaTable.update({ MangaTable.id eq manga }) { it[MangaTable.sourceReference] = sourceId } }
+            val chapter = { url: String, name: String ->
+                SChapter.create().apply {
+                    this.url = url
+                    this.name = name
+                    chapter_number = -1f
+                }
+            }
+            val entry = { transaction { MangaTable.selectAll().where { MangaTable.id eq manga }.first() } }
+            runBlocking { Chapter.updateChapterListDatabase(entry(), listOf(chapter("/c/b", "B"), chapter("/c/a", "A")), normalizing) }
+            stored(manga).forEach { stored ->
+                transaction { ChapterTable.update({ ChapterTable.id eq stored.id }) { it[ChapterTable.isDownloaded] = true } }
+                val folder = File(runBlocking { getChapterDownloadPath(manga, stored.name, stored.scanlator) })
+                folder.mkdirs()
+                File(folder, "page").writeText(stored.url)
+            }
+
+            // Newest first: reversed, the matches are A->A, B->C, A->B.
+            val fetched = listOf(chapter("/c/a-alt", "B"), chapter("/c/b", "C"), chapter("/c/a", "A"))
+            runBlocking { Chapter.updateChapterListDatabase(entry(), fetched, normalizing) }
+
+            val after = stored(manga).associateBy { it.url }
+            assertEquals("B", after.getValue("/c/a").name, "A is written with its last match")
+            assertEquals("C", after.getValue("/c/b").name)
+            assertTrue(after.values.all { it.downloaded }, "both downloads were preserved: $after")
+            val folderOf = { name: String -> File(runBlocking { getChapterDownloadPath(manga, name, null) }) }
+            assertEquals("/c/a", File(folderOf("B"), "page").readText())
+            assertEquals("/c/b", File(folderOf("C"), "page").readText())
+            listOf("A", "B", "C").forEach { folderOf(it).deleteRecursively() }
+        } finally {
+            GetSource.unregisterSource(sourceId)
+        }
     }
 
     @Test

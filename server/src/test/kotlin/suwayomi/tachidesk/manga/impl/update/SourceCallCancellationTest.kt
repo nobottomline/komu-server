@@ -146,6 +146,34 @@ class SourceCallCancellationTest {
     }
 
     @Test
+    fun `cancellation reaches a body read after a direct execute`() {
+        // No Rx and no await: the interceptor's binding alone must outlive the headers.
+        val client = client(cancellable = true)
+        val reading = java.util.concurrent.CountDownLatch(1)
+        val update =
+            scope.launch {
+                withCancellableCalls {
+                    val body =
+                        client
+                            .newCall(GET(server.baseUrl + "/stall-body"))
+                            .execute()
+                            .body
+                            .source()
+                    body.require(1)
+                    reading.countDown()
+                    body.readUtf8()
+                }
+            }
+        assertTrue(reading.await(10, TimeUnit.SECONDS), "the body read started")
+        Thread.sleep(100)
+
+        update.cancel()
+
+        assertNotNull(update.joinWithin(3_000), "the read ends within the bound")
+        server.awaitClosedByClient(1, 3_000)
+    }
+
+    @Test
     fun `a call that completed is never cancelled when its owner ends`() {
         val client = client(cancellable = true)
         val call = client.newCall(GET(server.baseUrl + "/text"))

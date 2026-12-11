@@ -44,19 +44,28 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
         }
     }
 
+    // Komu: a client's arrival or departure and the shared subscription's
+    // start or cancellation happen together, so a departing last client
+    // never cancels the subscription a new client just relied on.
+    private val lifecycle = Any()
+
     override fun addClient(ctx: WsContext) {
         logger.info { ctx.sessionId() }
-        super.addClient(ctx)
-        if (job?.isActive != true) {
-            job = start()
+        synchronized(lifecycle) {
+            super.addClient(ctx)
+            if (job?.isActive != true) {
+                job = start()
+            }
         }
     }
 
     override fun removeClient(ctx: WsContext) {
-        super.removeClient(ctx)
-        if (clients.isEmpty()) {
-            job?.cancel()
-            job = null
+        synchronized(lifecycle) {
+            super.removeClient(ctx)
+            if (clients.isEmpty()) {
+                job?.cancel()
+                job = null
+            }
         }
     }
 
