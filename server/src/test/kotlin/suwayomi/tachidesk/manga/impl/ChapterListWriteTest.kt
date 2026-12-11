@@ -1,6 +1,8 @@
 package suwayomi.tachidesk.manga.impl
 
 import eu.kanade.tachiyomi.source.model.SChapter
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.h2.tools.TriggerAdapter
 import org.jetbrains.exposed.v1.core.SortOrder
@@ -12,12 +14,15 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import suwayomi.tachidesk.manga.impl.update.UpdateOnlySource
+import suwayomi.tachidesk.manga.impl.util.getChapterDownloadPath
+import suwayomi.tachidesk.manga.impl.util.source.GetSource
 import suwayomi.tachidesk.manga.model.table.ChapterTable
 import suwayomi.tachidesk.manga.model.table.MangaTable
 import suwayomi.tachidesk.manga.model.table.toDataClass
 import suwayomi.tachidesk.test.ApplicationTest
 import suwayomi.tachidesk.test.clearTables
 import suwayomi.tachidesk.test.createLibraryManga
+import java.io.File
 import java.sql.Connection
 import java.sql.ResultSet
 import java.util.concurrent.atomic.AtomicInteger
@@ -69,6 +74,8 @@ class ChapterListWriteTest : ApplicationTest() {
 
     @AfterEach
     fun cleanup() {
+        Chapter.whileCommitting = null
+        GetSource.unregisterSource(source.id)
         transaction { exec("DROP TRIGGER IF EXISTS komu_test_chapter_row_updates") }
         clearTables(ChapterTable, MangaTable)
     }
@@ -162,6 +169,46 @@ class ChapterListWriteTest : ApplicationTest() {
         fetch(manga, list())
 
         assertEquals(0, fetch(manga, list()))
+    }
+
+    @Test
+    fun `a commit cancelled half-way still renames the chapter and its download together`() {
+        val manga = createLibraryManga("Cancelled commit title")
+        val sourceId = source.id
+        GetSource.registerSource(sourceId to source)
+        transaction { MangaTable.update({ MangaTable.id eq manga }) { it[MangaTable.sourceReference] = sourceId } }
+        fetch(manga, sourceList(3))
+        val stored = stored(manga).first { it.url == "/c/2" }
+        transaction {
+            ChapterTable.update({ ChapterTable.id eq stored.id }) {
+                it[ChapterTable.isDownloaded] = true
+                it[ChapterTable.pageCount] = 5
+            }
+        }
+        val oldFolder = File(runBlocking { getChapterDownloadPath(manga, stored.name, stored.scanlator) })
+        oldFolder.mkdirs()
+        File(oldFolder, "001.jpg").writeText("page")
+
+        // The stop arrives once the commit has begun.
+        val entry = transaction { MangaTable.selectAll().where { MangaTable.id eq manga }.first() }
+        val renamed = sourceList(3, rename = mapOf(2 to "Chapter 2 (fixed)"))
+        runBlocking {
+            val job =
+                launch {
+                    val update = coroutineContext.job
+                    Chapter.whileCommitting = { update.cancel() }
+                    Chapter.updateChapterListDatabase(entry, renamed, source)
+                }
+            job.join()
+        }
+
+        val after = stored(manga).first { it.url == "/c/2" }
+        assertEquals("Chapter 2 (fixed)", after.name, "the commit ran to its end")
+        assertTrue(after.downloaded)
+        val newFolder = File(runBlocking { getChapterDownloadPath(manga, after.name, after.scanlator) })
+        assertTrue(File(newFolder, "001.jpg").exists(), "the download moved with the row")
+        assertTrue(!oldFolder.exists())
+        newFolder.deleteRecursively()
     }
 
     @Test

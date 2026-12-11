@@ -75,6 +75,9 @@ private fun List<ChapterDataClass>.removeDuplicates(currentChapter: ChapterDataC
 object Chapter {
     private val logger = KotlinLogging.logger { }
 
+    /** Test seam: runs inside the chapter list commit's protected section, before it writes. */
+    internal var whileCommitting: (suspend () -> Unit)? = null
+
     /** get chapter list when showing a manga */
     suspend fun getChapterList(
         mangaId: Int,
@@ -234,6 +237,7 @@ object Chapter {
         // meanwhile takes effect after it, so a download folder renamed for
         // the new chapter name is never left behind by a rolled-back row.
         withContext(NonCancellable + withoutCallOwner()) {
+            whileCommitting?.invoke()
             suspendTransaction {
                 // we got some clean up due
                 if (chaptersIdsToDelete.isNotEmpty()) {
@@ -307,7 +311,7 @@ object Chapter {
                 // chapter list costs no row update. The download folder check
                 // (and rename) still runs for every downloaded chapter, as before.
                 val rowsToUpdate =
-                    plan.toUpdate.mapNotNull { (fetched, stored) ->
+                    plan.rowUpdates.mapNotNull { (fetched, stored) ->
                         val downloadPreserved = !stored.downloaded || updateChapterDownloadDir(stored, fetched, mangaDir)
                         val columns = ChapterListColumns.updated(fetched, stored, downloadPreserved)
                         if (columns == ChapterListColumns.stored(stored)) null else Triple(stored.id, columns, fetched.memo)

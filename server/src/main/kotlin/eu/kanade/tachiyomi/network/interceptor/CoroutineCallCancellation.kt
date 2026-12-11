@@ -16,8 +16,8 @@ import okio.Buffer
 import okio.BufferedSource
 import okio.ForwardingSource
 import okio.buffer
-import kotlin.coroutines.CoroutineContext
 import java.io.IOException
+import kotlin.coroutines.CoroutineContext
 
 /**
  * Komu: the job that owns the blocking calls made on the current thread, set

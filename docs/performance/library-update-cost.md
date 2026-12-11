@@ -37,7 +37,9 @@ HTTP call:
   suspend source that reads the body after `awaitSuccess()` is covered too.
 
 OkHttp's `Call.cancel()` aborts the connect, the wait for headers and the
-body read. A protected section (below) runs without a call owner, so a call
+body read. It does not interrupt a system DNS lookup in progress
+(`InetAddress.getAllByName`): a worker stuck in one exits when the resolver
+returns, and the run stays `CANCELLING` until then. A protected section (below) runs without a call owner, so a call
 made there (extension code reached from it) is not cancelled half-way. Parsing a body already in memory (Jsoup, JSON) is not
 interruptible; it is bounded by one page. A client an extension builds from
 scratch (not from the shared client) is outside the interceptor; the Rx path
@@ -103,11 +105,12 @@ The status model behind it:
   the run lock; it publishes `CANCELLING` and then cancels them on its own
   coroutine, so a cancellation handler (an extension's call event listener)
   holds up neither the lock nor the stop request.
-- **Threads.** A source's work runs on the I/O pool, not the default pool:
+- **Threads.** A source's work runs on its own view of the I/O pool (whose
+  threads do not count against the pool's limit), not on the default pool:
   sources block on I/O, and six blocked workers on a six-core phone would
-  otherwise hold every default thread. The stop's coroutine runs on the
-  I/O pool too, so it reaches the calls even while blocked work holds the
-  default pool.
+  otherwise hold every default thread. The stop's coroutine and the HTTP
+  handlers run on the I/O pool itself, so they reach the calls whatever the
+  blocked source work holds.
 - **GraphQL deltas.** Deltas waiting for a slow subscriber are merged only
   within one run and queue generation; a new one replaces them, carrying
   the full status as `initial`, and a waiting full status is brought up to
@@ -137,7 +140,10 @@ row was then rewritten.
   lists of up to two thousand chapters with duplicate urls, renumbering,
   removals and missing upload dates; the url reads per fetched chapter are
   counted and bounded by a constant.
-- Only rows whose written columns change are updated
+- One update per stored chapter, the last that matched it (a source's
+  `prepareNewChapter` can turn two fetched urls into one stored url; the
+  batch update applied every match, so the last won). Only rows whose
+  written columns change are updated
   (`ChapterListColumns`, comparing values as the database stores them:
   truncated names, the memo's JSON text, and on H2 -0.0 as 0.0). The download-folder check still runs for every
   downloaded chapter, as before. `chaptersLastFetchedAt` is still written on

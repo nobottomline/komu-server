@@ -28,7 +28,14 @@ import kotlin.math.max
 internal class ChapterListPlan(
     val toInsert: List<ChapterDataClass>,
     val toUpdate: List<MatchedChapter>,
-)
+) {
+    /**
+     * One update per stored chapter: the last that matched it. A source's
+     * `prepareNewChapter` can turn two fetched urls into one stored url,
+     * and the batch update applied every match in turn, so the last won.
+     */
+    val rowUpdates: Collection<MatchedChapter> get() = toUpdate.associateBy { it.stored.id }.values
+}
 
 internal data class MatchedChapter(
     val fetched: ChapterDataClass,
@@ -121,8 +128,7 @@ internal data class ChapterListColumns(
 ) {
     companion object {
         /** H2 keeps -0.0 as 0.0; PostgreSQL keeps it. */
-        private fun storedFloat(value: Float): Float =
-            if (value == 0f && serverConfig.databaseType.value == DatabaseType.H2) 0f else value
+        private fun storedFloat(value: Float): Float = if (value == 0f && serverConfig.databaseType.value == DatabaseType.H2) 0f else value
 
         /** The JSON text the memo column stores. */
         private fun memoText(memo: JsonObject): String = if (memo.isEmpty()) "{}" else Json.encodeToString(memo)

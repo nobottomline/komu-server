@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import org.junit.jupiter.api.Test
 import suwayomi.tachidesk.manga.impl.util.lang.EMPTY
 import suwayomi.tachidesk.manga.model.dataclass.ChapterDataClass
+import suwayomi.tachidesk.test.ApplicationTest
 import kotlin.math.max
 import kotlin.random.Random
 import kotlin.test.assertEquals
@@ -19,7 +20,8 @@ import kotlin.test.assertTrue
  * replaced, on large lists with duplicate urls, renumbering, removals and
  * missing upload dates, at a cost linear in the list sizes.
  */
-class ChapterListReconciliationTest {
+// ApplicationTest: comparing columns reads ChapterTable, which needs the server config.
+class ChapterListReconciliationTest : ApplicationTest() {
     /** An SChapter that counts the reads of its url: the matching's unit of work. */
     private class CountingChapter(
         private val urlValue: String,
@@ -171,6 +173,18 @@ class ChapterListReconciliationTest {
         assertEquals(listOf(first.id), plan.toUpdate.map { it.stored.id })
         assertSame(first, plan.toUpdate.single().stored)
         assertTrue(plan.toInsert.isEmpty())
+    }
+
+    @Test
+    fun `two fetched chapters that match one stored chapter update it once, with the last`() {
+        val random = Random(7)
+        val stored = stored(4, "/same", random)
+        val first = MatchedChapter(stored.copy(name = "First match"), stored)
+        val last = MatchedChapter(stored.copy(name = "Last match"), stored)
+
+        val rows = ChapterListPlan(emptyList(), listOf(first, last)).rowUpdates
+
+        assertEquals(listOf("Last match"), rows.map { it.fetched.name }, "the batch update applied both; the last won")
     }
 
     @Test

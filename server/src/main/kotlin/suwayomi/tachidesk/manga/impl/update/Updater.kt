@@ -9,6 +9,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -30,11 +31,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import suwayomi.tachidesk.global.impl.sync.SyncManager
 import suwayomi.tachidesk.manga.impl.Category
 import suwayomi.tachidesk.manga.impl.CategoryManga
@@ -62,6 +63,12 @@ class Updater : IUpdater {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val notifyFlow = Channel<Unit>(Channel.CONFLATED)
+
+    // Komu: source work (blocking calls) runs on this view of the I/O pool;
+    // a view's threads do not count against the pool's own limit. Each title
+    // fetches its details and chapters at once, for at most 20 sources.
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val sourceDispatcher = Dispatchers.IO.limitedParallelism(40)
 
     // Komu: library update runs (see UpdateStatus). A start coroutine lives
     // outside `scope`, which clearing the queue cancels.
@@ -415,7 +422,7 @@ class Updater : IUpdater {
                     // queues: a new one replaces them with its full status. A full status
                     // already waiting is brought up to this one.
                     val fullStatus = key != pendingUpdatesKey || pendingUpdates?.initial != null
-                    key to if (fullStatus) updates.copy(initial = getStatus()) else updates
+                    key to if (fullStatus) updates.copy(initial = getStatus().copy(isRunning = running)) else updates
                 }
             pendingUpdates = pendingUpdates?.takeIf { key == pendingUpdatesKey }?.then(updates) ?: updates
             pendingUpdatesKey = key
@@ -522,10 +529,10 @@ class Updater : IUpdater {
                 logger.info { "Updating ${job.manga}" }
                 // Komu: a stop cancels this job, and with it the source's
                 // blocking HTTP calls (see `withCancellableCalls`). Sources
-                // block on I/O, so they run on the I/O pool: blocked workers
-                // never take every thread of the default pool, which the
-                // stop and the rest of the server need.
-                withContext(Dispatchers.IO) {
+                // block on I/O, so they run on their own I/O threads: blocked
+                // workers take no thread of the default pool or of the I/O
+                // pool, which the stop and the request handlers use.
+                withContext(sourceDispatcher) {
                     withCancellableCalls {
                         Manga.updateMangaAndChapters(
                             job.manga.id,
