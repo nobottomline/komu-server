@@ -251,9 +251,12 @@ class LibraryUpdateStopTest : ApplicationTest() {
         var second: String? = null
         val seenDuringCommit = java.util.concurrent.atomic.AtomicBoolean(false)
         afterDownloadFolderMoved = {
-            updater.stopLibraryUpdate(second)
+            // The run that is moving the folder is the current one.
+            val stopped = updater.stopLibraryUpdate(runId = null)
             Thread.sleep(500)
-            seenDuringCommit.set(frames.any { it.runId == second && it.runState == UpdateRunState.CANCELLED })
+            // The summary is set with every publication, without a collector in between.
+            val summary = updater.statusDeprecated.value
+            seenDuringCommit.set(summary.runId == stopped.runId && summary.runState == UpdateRunState.CANCELLED)
         }
         try {
             second = updater.startLibraryUpdate(categories, clear = true, forceAll = true)

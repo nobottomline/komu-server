@@ -201,6 +201,19 @@ slow downloads.
   app's `/v1` solver endpoint, the Swift task behind it keeps waiting for
   its WebView solve (`CloudflareChallengeEndpoint.swift`); it should be
   cancelled with its client, keeping the shared solve for others.
+- **Auto-download after the commit.** With automatic downloads on (off by
+  default), the protected section also reads the unread chapters and picks
+  the new ones to enqueue, linearly per chapter at a zero limit; a stop
+  waits for that too. It could be computed before the section, with the
+  enqueue kept for committed chapters.
+- **Downloads finishing during a fetch (upstream).** A download that
+  finishes after the stored chapters were read can be overwritten by the
+  update's `isDownloaded`/`pageCount` when the same fetch also changes the
+  chapter. Reading the download state right before the folder move would
+  close it.
+- **Latest chapter lookup.** `Manga.getLatestChapter` walks the stored
+  chapters with `maxByOrNull` before reconciliation starts, with no
+  cancellation check; one SQL row would do.
 - **Single-title queue.** Upstream's `addMangasToQueue` (GraphQL, and a
   library change of an uninitialized title) queues jobs outside any run
   into the same status list. A run's start drops the previous run's titles

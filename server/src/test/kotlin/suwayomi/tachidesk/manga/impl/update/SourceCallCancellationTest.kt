@@ -182,6 +182,8 @@ class SourceCallCancellationTest {
         // it waits for suspend work of its own with runBlockingWithCallOwner.
         val waiting = java.util.concurrent.CountDownLatch(1)
         val waitEnded = java.util.concurrent.CountDownLatch(1)
+        // Ends the wait if the owner never does, so a failing run leaves no thread behind.
+        val fallback = kotlinx.coroutines.CompletableDeferred<Unit>()
         val client =
             client(cancellable = true)
                 .newBuilder()
@@ -189,7 +191,7 @@ class SourceCallCancellationTest {
                     try {
                         runBlockingWithCallOwner {
                             waiting.countDown()
-                            kotlinx.coroutines.awaitCancellation()
+                            fallback.await()
                         }
                     } finally {
                         waitEnded.countDown()
@@ -205,8 +207,12 @@ class SourceCallCancellationTest {
         update.cancel()
 
         // The caller's coroutine ends at once either way; the interceptor's thread must end too.
-        assertTrue(waitEnded.await(3, TimeUnit.SECONDS), "the interceptor's wait ended with the owner")
-        assertNotNull(update.joinWithin(3_000))
+        try {
+            assertTrue(waitEnded.await(3, TimeUnit.SECONDS), "the interceptor's wait ended with the owner")
+            assertNotNull(update.joinWithin(3_000))
+        } finally {
+            fallback.complete(Unit)
+        }
     }
 
     @Test
