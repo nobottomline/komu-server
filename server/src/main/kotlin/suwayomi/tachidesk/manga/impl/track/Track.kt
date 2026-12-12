@@ -120,7 +120,7 @@ object Track {
 
     suspend fun search(input: SearchInput): List<TrackSearchDataClass> {
         val tracker = TrackerManager.getTracker(input.trackerId)!!
-        val list = tracker.search(input.title)
+        val list = tracker.search(input.title, allowNsfw = input.allowNsfw)
         return list.insertAll().map {
             TrackSearchDataClass(
                 id = it[TrackSearchTable.id].value,
@@ -532,6 +532,7 @@ object Track {
     data class SearchInput(
         val trackerId: Int,
         val title: String,
+        val allowNsfw: Boolean = false,
     )
 
     @Serializable

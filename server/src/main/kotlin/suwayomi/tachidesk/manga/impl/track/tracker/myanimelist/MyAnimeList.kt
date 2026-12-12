@@ -113,7 +113,12 @@ class MyAnimeList(
         }
     }
 
-    override suspend fun search(query: String): List<TrackSearch> {
+    override suspend fun search(query: String): List<TrackSearch> = search(query, allowNsfw = false)
+
+    override suspend fun search(
+        query: String,
+        allowNsfw: Boolean,
+    ): List<TrackSearch> {
         if (query.startsWith(SEARCH_ID_PREFIX)) {
             query.substringAfter(SEARCH_ID_PREFIX).toIntOrNull()?.let { id ->
                 return listOf(api.getMangaDetails(id))
@@ -126,7 +131,7 @@ class MyAnimeList(
             }
         }
 
-        return api.search(query)
+        return api.search(query, allowNsfw = allowNsfw)
     }
 
     override suspend fun refresh(track: Track): Track = api.findListItem(track) ?: add(track)

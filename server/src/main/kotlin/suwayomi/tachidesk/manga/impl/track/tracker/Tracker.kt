@@ -54,6 +54,11 @@ abstract class Tracker(
 
     abstract suspend fun search(query: String): List<TrackSearch>
 
+    open suspend fun search(
+        query: String,
+        allowNsfw: Boolean,
+    ): List<TrackSearch> = search(query)
+
     abstract suspend fun refresh(track: Track): Track
 
     open fun authUrl(): String? = null

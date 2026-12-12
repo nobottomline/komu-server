@@ -14,6 +14,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.serialization.json.Json
 import okhttp3.FormBody
 import okhttp3.Headers
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
@@ -27,15 +28,28 @@ import suwayomi.tachidesk.manga.impl.track.tracker.myanimelist.dto.MALOAuth
 import suwayomi.tachidesk.manga.impl.track.tracker.myanimelist.dto.MALSearchResult
 import suwayomi.tachidesk.manga.impl.track.tracker.myanimelist.dto.MALUser
 import suwayomi.tachidesk.manga.impl.track.tracker.myanimelist.dto.MALUserSearchResult
-import uy.kohesive.injekt.injectLazy
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import java.text.SimpleDateFormat
 import java.util.Locale
 
-class MyAnimeListApi(
+class MyAnimeListApi internal constructor(
     private val client: OkHttpClient,
-    interceptor: MyAnimeListInterceptor,
+    interceptor: Interceptor,
+    private val baseApiUrl: String,
+    private val jsonProvider: () -> Json,
 ) {
-    private val json: Json by injectLazy()
+    constructor(
+        client: OkHttpClient,
+        interceptor: MyAnimeListInterceptor,
+    ) : this(
+        client = client,
+        interceptor = interceptor,
+        baseApiUrl = BASE_API_URL,
+        jsonProvider = { Injekt.get() },
+    )
+
+    private val json: Json by lazy { jsonProvider() }
 
     private val authClient = client.newBuilder().addInterceptor(interceptor).build()
 
@@ -74,16 +88,21 @@ class MyAnimeListApi(
             }
         }
 
-    suspend fun search(query: String): List<TrackSearch> =
+    suspend fun search(
+        query: String,
+        allowNsfw: Boolean = false,
+    ): List<TrackSearch> =
         withIOContext {
-            val url =
-                "$BASE_API_URL/manga"
+            val urlBuilder =
+                "$baseApiUrl/manga"
                     .toUri()
                     .buildUpon()
                     // MAL API throws a 400 when the query is over 64 characters...
                     .appendQueryParameter("q", query.take(64))
-                    .appendQueryParameter("nsfw", "true")
-                    .build()
+            if (allowNsfw) {
+                urlBuilder.appendQueryParameter("nsfw", "true")
+            }
+            val url = urlBuilder.build()
             with(json) {
                 authClient
                     .newCall(GET(url.toString()))
@@ -99,7 +118,7 @@ class MyAnimeListApi(
     suspend fun getMangaDetails(id: Int): TrackSearch =
         withIOContext {
             val url =
-                "$BASE_API_URL/manga"
+                "$baseApiUrl/manga"
                     .toUri()
                     .buildUpon()
                     .appendPath(id.toString())
