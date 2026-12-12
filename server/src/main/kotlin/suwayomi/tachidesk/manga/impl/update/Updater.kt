@@ -716,7 +716,7 @@ class Updater internal constructor(
             return
         }
         // Transition to COMPLETED and publish to all subscribers atomically under runLock.
-        publish(isRunning = false) {
+        publish(isRunning = null) {
             val current = runId == job.runId && runState == UpdateRunState.RUNNING
             if (current) runState = UpdateRunState.COMPLETED
             current
@@ -859,7 +859,7 @@ class Updater internal constructor(
                 // In case no manga gets updated and no update job was running before,
                 // transition to COMPLETED and publish atomically under runLock so no
                 // replacement run can observe COMPLETED before subscribers receive it.
-                publish(isRunning = false) {
+                publish(isRunning = null) {
                     val current = runId == id && runState == UpdateRunState.QUEUED
                     if (current) {
                         this@Updater.updateStatusCategories = updateStatusCategories
@@ -1077,7 +1077,13 @@ class Updater internal constructor(
                     synchronized(lock) {
                         when {
                             items.isNotEmpty() -> {
-                                items.removeFirst()
+                                val first = items.removeFirst()
+                                val trailing = trailingProgress
+                                if (trailing != null && items.size < capacity) {
+                                    items.addLast(trailing)
+                                    trailingProgress = null
+                                }
+                                first
                             }
 
                             trailingProgress != null -> {

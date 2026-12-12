@@ -151,7 +151,13 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
                     synchronized(lock) {
                         when {
                             items.isNotEmpty() -> {
-                                items.removeFirst()
+                                val first = items.removeFirst()
+                                val trailing = trailingProgress
+                                if (trailing != null && items.size < capacity) {
+                                    items.addLast(trailing)
+                                    trailingProgress = null
+                                }
+                                first
                             }
 
                             trailingProgress != null -> {
@@ -285,6 +291,7 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
         private var lastSnapshotEpoch = -1L
         private var lastRunId: String? = null
         private val sentMangaIds = HashSet<Int>()
+        private val skippedMangaIds = HashSet<Int>()
 
         fun encodeSnapshot(emission: UpdateStatusEmission): UpdateStatusDeltaFrame {
             val status = emission.status
@@ -303,6 +310,8 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
             }
             sentMangaIds.clear()
             sentMangaIds.addAll(seen)
+            skippedMangaIds.clear()
+            status.mangaStatusMap[JobStatus.SKIPPED]?.forEach { skippedMangaIds.add(it.id) }
             hasSentSnapshot = true
             lastSequence = status.sequence
             lastSnapshotEpoch = emission.snapshotEpoch
@@ -322,8 +331,12 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
 
         fun encode(emission: UpdateStatusEmission): UpdateStatusDeltaFrame {
             val status = emission.status
+            val overlapsSkipped =
+                skippedMangaIds.isNotEmpty() &&
+                    emission.changedJobs.any { it.manga.id in skippedMangaIds }
             val canSendDelta =
                 hasSentSnapshot &&
+                    !overlapsSkipped &&
                     status.sequence == lastSequence + 1L &&
                     emission.snapshotEpoch == lastSnapshotEpoch &&
                     status.runId == lastRunId

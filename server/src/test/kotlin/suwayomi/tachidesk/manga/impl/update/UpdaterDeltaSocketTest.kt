@@ -746,4 +746,45 @@ class UpdaterDeltaSocketTest : ApplicationTest() {
 
         assertTrue(detachedSent.isEmpty(), "removed sessions must not receive direct fallback replies")
     }
+
+    @Test
+    fun `trailing progress is promoted into FIFO on dequeue so later text reply cannot overtake it`(): Unit =
+        runBlocking {
+            val queue = UpdaterSocket.ClientEventQueue(capacity = 2)
+
+            fun emission(seq: Long) =
+                UpdateStatusEmission(
+                    status = UpdateStatus(running = true, runId = "r-order", runState = UpdateRunState.RUNNING, sequence = seq),
+                    changedJobs = emptyList(),
+                    snapshotEpoch = 1L,
+                    isProtectedTransition = false,
+                )
+
+            assertEquals(
+                UpdaterSocket.EnqueueResult.ENQUEUED,
+                queue.enqueue(UpdaterSocket.ClientEvent.StatusSnapshot(emission(1L))),
+            )
+            assertEquals(
+                UpdaterSocket.EnqueueResult.ENQUEUED,
+                queue.enqueue(UpdaterSocket.ClientEvent.StatusSnapshot(emission(2L))),
+            )
+            assertEquals(
+                UpdaterSocket.EnqueueResult.ENQUEUED,
+                queue.enqueue(UpdaterSocket.ClientEvent.Emission(emission(3L))),
+            )
+
+            // Dequeue first protected snapshot -> promotes trailing progress (seq 3) into FIFO tail.
+            assertEquals(1L, assertNotNull(queue.dequeue()).sequence)
+
+            // Later text reply enters after promoted seq 3 (or evicts seq 3 when full, never overtakes it).
+            assertEquals(
+                UpdaterSocket.EnqueueResult.ENQUEUED,
+                queue.enqueue(UpdaterSocket.ClientEvent.TextReply("invalid")),
+            )
+
+            val remaining = listOf(assertNotNull(queue.dequeue()), assertNotNull(queue.dequeue()))
+            queue.close()
+            assertEquals(2L, remaining[0].sequence)
+            assertIs<UpdaterSocket.ClientEvent.TextReply>(remaining[1])
+        }
 }
