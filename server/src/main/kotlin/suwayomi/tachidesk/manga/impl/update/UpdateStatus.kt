@@ -90,3 +90,56 @@ data class UpdateUpdates(
     val skippedMangasCount: Int,
     val initial: UpdateUpdates?,
 )
+
+/**
+ * Komu (additive): slim manga metadata carried by [UpdateStatusDeltaFrame]
+ * for opt-in `?mode=delta` WebSocket clients.
+ */
+data class UpdateMangaSummary(
+    val id: Int,
+    val title: String,
+    val thumbnailUrl: String?,
+    val sourceId: String?,
+)
+
+/**
+ * Komu (additive): wire frame emitted on `/api/v1/update?mode=delta`.
+ *
+ * - [frameType] is `"snapshot"` (complete state for the current run/epoch,
+ *   emitted on connect, on `"STATUS"`, on run/epoch change, or after a
+ *   sequence gap) or `"delta"` (only titles whose status changed in this
+ *   publication).
+ * - [counts] carries the full per-status totals for this [sequence].
+ * - [mangaStatuses] maps each [JobStatus] to its manga IDs (all IDs on
+ *   `"snapshot"`, only changed IDs on `"delta"`).
+ * - [mangas] carries summaries for all titles on `"snapshot"`, and only
+ *   titles not yet sent to this client in the current run/epoch on `"delta"`.
+ */
+data class UpdateStatusDeltaFrame(
+    val frameType: String,
+    val running: Boolean,
+    val runId: String?,
+    val runState: UpdateRunState?,
+    val sequence: Long,
+    val serverInstanceId: String?,
+    val counts: Map<JobStatus, Int>,
+    val mangaStatuses: Map<JobStatus, List<Int>>,
+    val mangas: List<UpdateMangaSummary>,
+) {
+    companion object {
+        const val FRAME_SNAPSHOT = "snapshot"
+        const val FRAME_DELTA = "delta"
+    }
+}
+
+/**
+ * Komu: a published [UpdateStatus] paired with the jobs that changed in that
+ * publication and the [snapshotEpoch] marking structural changes (new run,
+ * queue clear, skipped-set replacement, or removal of non-run jobs) that
+ * require delta clients to resync with a full snapshot.
+ */
+data class UpdateStatusEmission(
+    val status: UpdateStatus,
+    val changedJobs: List<UpdateJob>,
+    val snapshotEpoch: Long,
+)

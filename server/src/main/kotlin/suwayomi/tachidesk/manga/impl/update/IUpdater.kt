@@ -2,6 +2,7 @@ package suwayomi.tachidesk.manga.impl.update
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
 import suwayomi.tachidesk.manga.model.dataclass.CategoryDataClass
 import suwayomi.tachidesk.manga.model.dataclass.MangaDataClass
 
@@ -38,6 +39,18 @@ interface IUpdater {
     val updates: Flow<UpdateUpdates>
 
     val statusDeprecated: StateFlow<UpdateStatus>
+
+    /**
+     * Komu: status publications paired with per-publication changed jobs and
+     * structural snapshot epoch, subscribed before the opening snapshot is read.
+     */
+    @Suppress("DEPRECATION")
+    val statusEmissions: Flow<UpdateStatusEmission>
+        get() = status.map { UpdateStatusEmission(it, emptyList(), snapshotEpoch = it.sequence) }
+
+    /** Komu: the latest published [UpdateStatusEmission]. */
+    fun currentStatusEmission(): UpdateStatusEmission =
+        UpdateStatusEmission(statusDeprecated.value, emptyList(), snapshotEpoch = statusDeprecated.value.sequence)
 
     fun reset()
 

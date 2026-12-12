@@ -1147,6 +1147,18 @@ class ServerConfig(
         description = "List of extension store index URLs",
     )
 
+    val maxUpdateSourcesInParallel: MutableStateFlow<Int> by IntSetting(
+        protoNumber = 98,
+        group = SettingGroup.LIBRARY_UPDATES,
+        privacySafe = true,
+        defaultValue = 0,
+        min = 0,
+        max = 20,
+        description =
+            "Maximum number of different sources updated in parallel during a library update. " +
+                "0 inherits maxSourcesInParallel",
+    )
+
     /** ****************************************************************** **/
     /**                                                                    **/
     /**                          Renamed settings                          **/

@@ -22,7 +22,9 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.consumeAsFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onCompletion
@@ -59,7 +61,15 @@ import kotlin.math.absoluteValue
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.seconds
 
-class Updater : IUpdater {
+class Updater internal constructor(
+    sharedMaxSourcesInParallel: Flow<Int>,
+    updateMaxSourcesInParallel: Flow<Int>,
+) : IUpdater {
+    constructor() : this(
+        sharedMaxSourcesInParallel = serverConfig.maxSourcesInParallel,
+        updateMaxSourcesInParallel = serverConfig.maxUpdateSourcesInParallel,
+    )
+
     private val logger = KotlinLogging.logger {}
     private val notifyFlowScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -125,6 +135,25 @@ class Updater : IUpdater {
             }
         }
 
+    // Komu: paired status + changed jobs + snapshot epoch for WebSocket clients
+    // (legacy and opt-in `?mode=delta`), emitted in the same publish critical
+    // section and sequence order as `statusFlow`.
+    private val statusEmissionsFlow =
+        MutableSharedFlow<UpdateStatusEmission>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    override val statusEmissions: Flow<UpdateStatusEmission> =
+        flow {
+            var latest = -1L
+            statusEmissionsFlow.onSubscription { emit(currentStatusEmission()) }.collect { emission ->
+                if (emission.status.sequence > latest) {
+                    latest = emission.status.sequence
+                    emit(emission)
+                }
+            }
+        }
+
+    override fun currentStatusEmission(): UpdateStatusEmission = synchronized(runLock) { latestStatusEmission }
+
     // Komu: each delta carries the number of the publication that made it.
     private val updatesFlow = MutableSharedFlow<Pair<Long, UpdateUpdates>>()
 
@@ -189,6 +218,13 @@ class Updater : IUpdater {
     private val _status = MutableStateFlow(UpdateStatus(serverInstanceId = serverInstanceId))
     override val statusDeprecated = _status.asStateFlow()
 
+    // Komu: incremented under `runLock` whenever the set of tracked/skipped
+    // titles undergoes a structural change (new run, queue clear, skipped-set
+    // replacement, single-manga enqueue, or non-run job removal).
+    private var snapshotEpoch = 0L
+    private var latestStatusEmission =
+        UpdateStatusEmission(_status.value, emptyList(), snapshotEpoch = 0L)
+
     // Komu: the deltas since the last publication. Recording one, and
     // taking them for a publication (read, then clear), happen under
     // `deltaLock`, so a delta recorded meanwhile goes to the next
@@ -205,8 +241,14 @@ class Updater : IUpdater {
     private val tracker = ConcurrentHashMap<Int, UpdateJob>()
     private val updateChannels = ConcurrentHashMap<String, Channel<UpdateJob>>()
 
-    private var maxSourcesInParallel = 20 // max permits, necessary to be set to be able to release up to 20 permits
+    private var maxSourcesInParallel = MAX_PARALLEL_SOURCES // max permits, necessary to be set to be able to release up to 20 permits
     private val semaphore = Semaphore(maxSourcesInParallel)
+
+    internal val currentMaxSourcesInParallel: Int
+        get() = maxSourcesInParallel
+
+    internal val availableUpdatePermits: Int
+        get() = semaphore.availablePermits
 
     private val lastUpdateKey = "lastGlobalUpdate"
     private val lastAutomatedUpdateKey = "lastAutomatedGlobalUpdate"
@@ -217,7 +259,12 @@ class Updater : IUpdater {
     init {
         serverConfig.subscribeTo(serverConfig.globalUpdateInterval, ::scheduleUpdateTask)
         serverConfig.subscribeTo(
-            serverConfig.maxSourcesInParallel,
+            combine(
+                sharedMaxSourcesInParallel,
+                updateMaxSourcesInParallel,
+            ) { sharedLimit, updateLimit ->
+                effectiveUpdateParallelism(sharedLimit, updateLimit)
+            }.distinctUntilChanged(),
             { newMaxPermits ->
                 val permitDifference = maxSourcesInParallel - newMaxPermits
                 maxSourcesInParallel = newMaxPermits
@@ -465,8 +512,11 @@ class Updater : IUpdater {
                                 this.categoryUpdates.clear()
                             }
                         }
+                    val emission = UpdateStatusEmission(status, updates.mangaUpdates, snapshotEpoch)
+                    latestStatusEmission = emission
                     _status.update { status }
                     statusFlow.tryEmit(status)
+                    statusEmissionsFlow.tryEmit(emission)
                     Triple(snapshot.runId to queueGeneration, updates, ++updatesPublication)
                 }
             // Deltas waiting for a slow subscriber are never merged across runs;
@@ -777,6 +827,7 @@ class Updater : IUpdater {
                     if (!(runId == id && runState == UpdateRunState.QUEUED)) return
                     this@Updater.updateStatusCategories = updateStatusCategories
                     this@Updater.updateStatusSkippedMangas = skippedMangas
+                    snapshotEpoch++
                     if (mangasToUpdate.isEmpty()) {
                         runState = UpdateRunState.COMPLETED
                         return@synchronized false
@@ -810,6 +861,7 @@ class Updater : IUpdater {
 
     override fun addMangasToQueue(mangas: List<MangaDataClass>) {
         synchronized(runLock) {
+            if (mangas.isNotEmpty()) snapshotEpoch++
             // create all manga update jobs before adding them to the queue so that the client is able to calculate the
             // progress properly right form the start
             mangas.forEach { tracker[it.id] = UpdateJob(it) }
@@ -913,13 +965,15 @@ class Updater : IUpdater {
         val jobs = extraJobs + scope.coroutineContext.job.children
         val channels = updateChannels.values.toList()
         updateChannels.clear()
-        tracker.values.removeIf { it.runId == null }
+        val removedUnowned = tracker.values.removeIf { it.runId == null }
+        if (removedUnowned) snapshotEpoch++
         synchronized(deltaLock) { mangaUpdates.values.removeIf { it.runId == null } }
         return DetachedQueue(jobs, channels)
     }
 
     /** Removes what belongs to runs other than [keep] (jobs queued outside a run stay). */
     private fun dropOtherRunsLocked(keep: String) {
+        snapshotEpoch++
         tracker.values.removeIf { it.runId != null && it.runId != keep }
         synchronized(deltaLock) {
             mangaUpdates.values.removeIf { it.runId != null && it.runId != keep }
@@ -932,6 +986,7 @@ class Updater : IUpdater {
     /** Takes the queued and running jobs off and clears the run's state; the caller cancels them. */
     private fun clearQueueLocked(): DetachedQueue {
         val detached = detachQueueLocked()
+        snapshotEpoch++
         tracker.clear()
         synchronized(deltaLock) {
             this.mangaUpdates.clear()
@@ -940,5 +995,14 @@ class Updater : IUpdater {
         this.updateStatusCategories = emptyMap()
         this.updateStatusSkippedMangas = emptyList()
         return detached
+    }
+
+    companion object {
+        internal const val MAX_PARALLEL_SOURCES = 20
+
+        internal fun effectiveUpdateParallelism(
+            sharedLimit: Int,
+            updateLimit: Int,
+        ): Int = (if (updateLimit > 0) updateLimit else sharedLimit).coerceIn(1, MAX_PARALLEL_SOURCES)
     }
 }
