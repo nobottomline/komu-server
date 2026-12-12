@@ -168,4 +168,75 @@ class UpdaterParallelismLimitTest : ApplicationTest() {
         waitFor { updater.statusDeprecated.value.runId == runId && updater.statusDeprecated.value.runState == UpdateRunState.COMPLETED }
         assertTrue(maxObserved.get() <= 2)
     }
+
+    @Test
+    fun `lowering then raising maxUpdateSourcesInParallel admits waiting sources without waiting for running ones`() {
+        val sharedLimit = MutableStateFlow(6)
+        val updateLimit = MutableStateFlow(2)
+        val updater = Updater(sharedLimit, updateLimit)
+        assertEquals(2, updater.currentMaxSourcesInParallel)
+
+        val inFlight = AtomicInteger(0)
+        val twoRunning = CompletableDeferred<Unit>()
+        val fourRunning = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>().also { releases += it }
+
+        val catId = Category.createCategory("Dynamic limit raise fixture")
+        categories += catId
+        (0 until 4).forEach { idx ->
+            val srcId = 82_200L + idx
+            val source =
+                object : UpdateOnlySource() {
+                    override val id: Long = srcId
+                    override val name: String = "DynamicSource-$idx"
+
+                    override suspend fun getMangaUpdate(
+                        manga: SManga,
+                        chapters: List<SChapter>,
+                        fetchDetails: Boolean,
+                        fetchChapters: Boolean,
+                    ): SMangaUpdate {
+                        val current = inFlight.incrementAndGet()
+                        if (current >= 2) twoRunning.complete(Unit)
+                        if (current >= 4) fourRunning.complete(Unit)
+                        try {
+                            release.await()
+                        } finally {
+                            inFlight.decrementAndGet()
+                        }
+                        return SMangaUpdate(
+                            manga,
+                            listOf(
+                                SChapter.create().apply {
+                                    url = "/dyn/$idx"
+                                    name = "Chapter 1"
+                                },
+                            ),
+                        )
+                    }
+                }
+            GetSource.registerSource(srcId to source)
+            sources += srcId
+            val mangaId = createLibraryManga("Dynamic Title $idx")
+            transaction { MangaTable.update({ MangaTable.id eq mangaId }) { it[sourceReference] = srcId } }
+            CategoryManga.addMangaToCategory(mangaId, catId)
+        }
+
+        val cats: List<CategoryDataClass> = listOf(assertNotNull(Category.getCategoryById(catId)))
+        val runId = updater.startLibraryUpdate(cats, clear = true, forceAll = true)
+
+        runBlocking { withTimeout(10_000) { twoRunning.await() } }
+
+        // Lower 2 -> 1 while both sources are active, then immediately raise 1 -> 4.
+        updateLimit.value = 1
+        waitFor { updater.currentMaxSourcesInParallel == 1 }
+        updateLimit.value = 4
+
+        // The 3rd and 4th sources must enter immediately without releasing the first two.
+        runBlocking { withTimeout(10_000) { fourRunning.await() } }
+        assertEquals(4, inFlight.get())
+
+        release.complete(Unit)
+        waitFor { updater.statusDeprecated.value.runId == runId && updater.statusDeprecated.value.runState == UpdateRunState.COMPLETED }
+    }
 }

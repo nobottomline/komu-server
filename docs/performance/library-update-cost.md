@@ -197,20 +197,27 @@ parallelism independently:
 
 - Clients without `mode=delta` keep receiving legacy `UpdateStatus` frames
   unchanged.
-- Every WebSocket client (both legacy and delta) has a bounded per-client FIFO
-  queue (`capacity = 64`) and awaits Jetty write-completion callbacks so slow
-  clients exert backpressure on their own queue. Overflow may evict only
-  ordinary progress frames; cancellation/terminal transitions (`CANCELLING`,
-  `CANCELLED`, `COMPLETED`, `FAILED`) and captured `"STATUS"` responses are
-  never evicted (in either the updater forwarder or the per-client queue) and
-  apply backpressure outside `runLock`.
-- `"STATUS"` captures its snapshot at the broadcast ordering point and is
-  released only after all earlier publications have been enqueued, so a
-  `"STATUS"` response can never overtake `CANCELLING`.
-- The client is registered before its opening snapshot is read, and its sender
-  coroutine delivers the opening snapshot first and drops any queued emission
-  with `sequence <= lastSentSequence`. This eliminates the opening-snapshot
-  race for all clients.
+- Every WebSocket client (both legacy and delta) subscribes directly to
+  `Updater.subscribeStatusEmissions`, which atomically registers the client and
+  captures its opening snapshot under `Updater.runLock`. There is no separate
+  async broadcast collector startup race, so even the first connected client
+  receives every subsequent transition (`CANCELLING`, `CANCELLED`, `COMPLETED`,
+  `FAILED`) in strict FIFO order after its opening snapshot.
+- `"STATUS"` captures and enqueues its snapshot via
+  `Updater.captureStatusForListener` under the same `Updater.runLock` ordering
+  point as publications, so a `"STATUS"` response is strictly ordered against
+  earlier and later transitions and can never overtake `CANCELLING` or stall.
+- Each client owns a strictly bounded per-client FIFO queue (`capacity = 64`)
+  and awaits Jetty write-completion callbacks (`Session.sendText(..., Callback)`)
+  so slow clients exert backpressure on their own queue without delaying other
+  clients, `Updater.publish`, or `stopLibraryUpdate`. Overflow evicts only
+  ordinary progress frames (retaining the latest trailing progress frame if
+  protected transitions fill all slots); if a stalled client overflows the hard
+  cap with protected frames (`CANCELLING`, `CANCELLED`, `COMPLETED`, `FAILED`,
+  `STATUS`), only that lagging session is immediately closed and removed.
+- `Updater` adjusts source parallelism through `DynamicPermitGate`, so lowering
+  and raising `maxUpdateSourcesInParallel` takes effect immediately without
+  blocking on in-flight sources.
 - Delta clients receive `UpdateStatusDeltaFrame` (`frameType` `"snapshot"` or
   `"delta"`, `running`, `runId`, `runState`, `sequence`, `serverInstanceId`,
   `counts`, `mangaStatuses`, `mangas`).

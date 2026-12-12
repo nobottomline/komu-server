@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.consumeAsFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -38,9 +39,7 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import suwayomi.tachidesk.global.impl.sync.SyncManager
 import suwayomi.tachidesk.manga.impl.Category
@@ -59,7 +58,6 @@ import java.util.Date
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.absoluteValue
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.seconds
 
@@ -137,29 +135,52 @@ class Updater internal constructor(
             }
         }
 
-    // Komu: paired status + changed jobs + snapshot epoch for WebSocket clients
-    // (legacy and opt-in `?mode=delta`), emitted in strict sequence order via a
-    // dedicated forwarder. Overflow may evict only non-protected progress
-    // emissions; cancellation and terminal transitions (`CANCELLING`,
-    // `CANCELLED`, `COMPLETED`, `FAILED`) are never evicted and apply
-    // backpressure outside `runLock`.
-    private val statusEmissionsFlow = MutableSharedFlow<UpdateStatusEmission>()
-    private val emissionQueueLock = Any()
-    private val pendingStatusEmissions = ArrayDeque<UpdateStatusEmission>()
-    private var protectedEmissionSlotWaiter: CompletableDeferred<Unit>? = null
-    private val statusEmissionsPending = Channel<Unit>(Channel.CONFLATED)
+    // Komu: synchronous per-subscriber status emission hooks ordered directly
+    // under `runLock`. Registering a listener and capturing its opening
+    // snapshot happen atomically in the same critical section, so no emission
+    // (including CANCELLING/CANCELLED) can fall between connect and subscribe,
+    // and publications never suspend on slow clients.
+    private val statusListeners = mutableListOf<(UpdateStatusEmission) -> Unit>()
 
-    /** Test seam: suspends the status-emission forwarder right before emitting to subscribers. */
+    /** Test seam: suspends a `statusEmissions` flow subscriber before forwarding an emission. */
     internal var beforeStatusEmissionForward: (suspend (UpdateStatusEmission) -> Unit)? = null
 
-    override val statusEmissions: Flow<UpdateStatusEmission> =
-        flow {
-            var latest = -1L
-            statusEmissionsFlow.onSubscription { emit(currentStatusEmission()) }.collect { emission ->
-                if (emission.status.sequence > latest) {
-                    latest = emission.status.sequence
-                    emit(emission)
+    override fun subscribeStatusEmissions(
+        listener: (UpdateStatusEmission) -> Unit,
+    ): Pair<UpdateStatusEmission, () -> Unit> =
+        synchronized(runLock) {
+            statusListeners.add(listener)
+            val opening = latestStatusEmission
+            opening to {
+                synchronized(runLock) {
+                    statusListeners.remove(listener)
                 }
+            }
+        }
+
+    override fun captureStatusForListener(deliver: (UpdateStatusEmission) -> Unit) {
+        synchronized(runLock) {
+            deliver(latestStatusEmission)
+        }
+    }
+
+    override val statusEmissions: Flow<UpdateStatusEmission> =
+        channelFlow {
+            val buffer = BoundedEmissionBuffer(STATUS_EMISSION_QUEUE_CAPACITY)
+            val (opening, unsubscribe) =
+                subscribeStatusEmissions { emission ->
+                    buffer.enqueue(emission)
+                }
+            try {
+                send(opening)
+                while (true) {
+                    val next = buffer.dequeue() ?: break
+                    beforeStatusEmissionForward?.invoke(next)
+                    send(next)
+                }
+            } finally {
+                unsubscribe()
+                buffer.close()
             }
         }
 
@@ -203,30 +224,6 @@ class Updater internal constructor(
     // The run and queue generation the waiting deltas belong to.
     private var pendingUpdatesKey: Pair<String?, Long>? = null
     private val updatesPending = Channel<Unit>(Channel.CONFLATED)
-
-    init {
-        notifyFlowScope.launch {
-            for (signal in statusEmissionsPending) {
-                while (true) {
-                    val next =
-                        synchronized(emissionQueueLock) {
-                            if (pendingStatusEmissions.isEmpty()) {
-                                null
-                            } else {
-                                pendingStatusEmissions.removeFirst().also {
-                                    if (pendingStatusEmissions.count { e -> e.isProtectedTransition } < STATUS_EMISSION_QUEUE_CAPACITY) {
-                                        protectedEmissionSlotWaiter?.complete(Unit)
-                                        protectedEmissionSlotWaiter = null
-                                    }
-                                }
-                            }
-                        } ?: break
-                    beforeStatusEmissionForward?.invoke(next)
-                    statusEmissionsFlow.emit(next)
-                }
-            }
-        }
-    }
 
     init {
         notifyFlowScope.launch {
@@ -277,22 +274,19 @@ class Updater internal constructor(
     private val tracker = ConcurrentHashMap<Int, UpdateJob>()
     private val updateChannels = ConcurrentHashMap<String, Channel<UpdateJob>>()
 
-    private var maxSourcesInParallel =
-        effectiveUpdateParallelism(
-            sharedMaxSourcesInParallel.value,
-            updateMaxSourcesInParallel.value,
-        )
-    private val semaphore =
-        Semaphore(
-            permits = MAX_PARALLEL_SOURCES,
-            acquiredPermits = MAX_PARALLEL_SOURCES - maxSourcesInParallel,
+    private val permitGate =
+        DynamicPermitGate(
+            effectiveUpdateParallelism(
+                sharedMaxSourcesInParallel.value,
+                updateMaxSourcesInParallel.value,
+            ),
         )
 
     internal val currentMaxSourcesInParallel: Int
-        get() = maxSourcesInParallel
+        get() = permitGate.currentLimit
 
     internal val availableUpdatePermits: Int
-        get() = semaphore.availablePermits
+        get() = permitGate.availablePermits
 
     private val lastUpdateKey = "lastGlobalUpdate"
     private val lastAutomatedUpdateKey = "lastAutomatedGlobalUpdate"
@@ -310,17 +304,7 @@ class Updater internal constructor(
                 effectiveUpdateParallelism(sharedLimit, updateLimit)
             }.distinctUntilChanged(),
             { newMaxPermits ->
-                val permitDifference = maxSourcesInParallel - newMaxPermits
-                maxSourcesInParallel = newMaxPermits
-
-                val addMorePermits = permitDifference < 0
-                for (i in 1..permitDifference.absoluteValue) {
-                    if (addMorePermits) {
-                        semaphore.release()
-                    } else {
-                        semaphore.acquire()
-                    }
-                }
+                permitGate.setLimit(newMaxPermits)
             },
             ignoreInitialValue = false,
         )
@@ -535,7 +519,6 @@ class Updater internal constructor(
         isRunning: Boolean?,
         precondition: (() -> Boolean)? = null,
     ) {
-        var emissionToForward: UpdateStatusEmission? = null
         publishMutex.withLock {
             val (key, updates, publication) =
                 synchronized(runLock) {
@@ -570,12 +553,11 @@ class Updater internal constructor(
                             isProtectedTransition = isStateTransition,
                         )
                     latestStatusEmission = emission
-                    emissionToForward = emission
                     _status.update { status }
                     statusFlow.tryEmit(status)
+                    statusListeners.forEach { listener -> listener(emission) }
                     Triple(snapshot.runId to queueGeneration, updates, ++updatesPublication)
                 }
-            emissionToForward?.let { enqueueStatusEmissionOutsideRunLock(it) }
             // Deltas waiting for a slow subscriber are never merged across runs;
             // after a stop (a new queue generation) the jobs queued outside the
             // run that it dropped leave them too.
@@ -593,35 +575,6 @@ class Updater internal constructor(
             pendingUpdatesPublication = publication
         }
         updatesPending.trySend(Unit)
-    }
-
-    private suspend fun enqueueStatusEmissionOutsideRunLock(emission: UpdateStatusEmission) {
-        while (true) {
-            val waiter =
-                synchronized(emissionQueueLock) {
-                    if (pendingStatusEmissions.size >= STATUS_EMISSION_QUEUE_CAPACITY) {
-                        val evictIdx = pendingStatusEmissions.indexOfFirst { !it.isProtectedTransition }
-                        if (evictIdx >= 0) {
-                            pendingStatusEmissions.removeAt(evictIdx)
-                        } else if (!emission.isProtectedTransition) {
-                            // Queue holds only protected transitions; drop incoming progress frame.
-                            return
-                        } else {
-                            // Queue is full of protected transitions; backpressure outside runLock.
-                            val existing = protectedEmissionSlotWaiter
-                            val deferred = existing ?: CompletableDeferred<Unit>().also { protectedEmissionSlotWaiter = it }
-                            return@synchronized deferred
-                        }
-                    }
-                    pendingStatusEmissions.addLast(emission)
-                    null
-                }
-            if (waiter == null) {
-                statusEmissionsPending.trySend(Unit)
-                return
-            }
-            waiter.await()
-        }
     }
 
     /** This delta followed by [next]: [next]'s totals, the latest job per title and category. */
@@ -663,7 +616,7 @@ class Updater internal constructor(
         channel
             .consumeAsFlow()
             .onEach { job ->
-                semaphore.withPermit {
+                permitGate.withPermit {
                     process(job, generation)
                 }
             }.catch {
@@ -1081,6 +1034,178 @@ class Updater internal constructor(
         this.updateStatusCategories = emptyMap()
         this.updateStatusSkippedMangas = emptyList()
         return detached
+    }
+
+    /**
+     * Komu: per-subscriber buffer for [statusEmissions]. Overflow evicts only
+     * ordinary progress frames, preserving all protected transitions in order
+     * and retaining the single latest trailing progress frame if protected
+     * transitions fill the queue.
+     */
+    private class BoundedEmissionBuffer(
+        private val capacity: Int,
+    ) {
+        private val lock = Any()
+        private val items = ArrayDeque<UpdateStatusEmission>()
+        private var trailingProgress: UpdateStatusEmission? = null
+        private var closed = false
+        private val wake = Channel<Unit>(Channel.CONFLATED)
+
+        fun enqueue(emission: UpdateStatusEmission) {
+            val added =
+                synchronized(lock) {
+                    if (closed) return@synchronized false
+                    if (items.size >= capacity) {
+                        val evictIdx = items.indexOfFirst { !it.isProtectedTransition }
+                        if (evictIdx >= 0) {
+                            items.removeAt(evictIdx)
+                        } else if (!emission.isProtectedTransition) {
+                            trailingProgress = emission
+                            return@synchronized true
+                        }
+                    }
+                    items.addLast(emission)
+                    if (trailingProgress != null && emission.status.sequence >= trailingProgress!!.status.sequence) {
+                        trailingProgress = null
+                    }
+                    true
+                }
+            if (added) wake.trySend(Unit)
+        }
+
+        suspend fun dequeue(): UpdateStatusEmission? {
+            while (true) {
+                val next =
+                    synchronized(lock) {
+                        when {
+                            items.isNotEmpty() -> {
+                                items.removeFirst()
+                            }
+
+                            trailingProgress != null -> {
+                                trailingProgress.also { trailingProgress = null }
+                            }
+
+                            closed -> {
+                                return null
+                            }
+
+                            else -> {
+                                null
+                            }
+                        }
+                    }
+                if (next != null) return next
+                if (wake.receiveCatching().isClosed) {
+                    return synchronized(lock) {
+                        items.removeFirstOrNull() ?: trailingProgress.also { trailingProgress = null }
+                    }
+                }
+            }
+        }
+
+        fun close() {
+            synchronized(lock) {
+                closed = true
+                items.clear()
+                trailingProgress = null
+            }
+            wake.close()
+        }
+    }
+
+    /**
+     * Komu: dynamic concurrency gate whose target limit can be lowered or
+     * raised immediately without blocking the config subscriber on in-flight
+     * sources.
+     */
+    internal class DynamicPermitGate(
+        initialLimit: Int,
+    ) {
+        private val lock = Any()
+        private var limit: Int = initialLimit
+        private var inUse: Int = 0
+        private val waiters = ArrayDeque<CompletableDeferred<Unit>>()
+
+        val currentLimit: Int
+            get() = synchronized(lock) { limit }
+
+        val availablePermits: Int
+            get() = synchronized(lock) { (limit - inUse).coerceAtLeast(0) }
+
+        fun setLimit(newLimit: Int) {
+            val toWake = mutableListOf<CompletableDeferred<Unit>>()
+            synchronized(lock) {
+                limit = newLimit
+                while (inUse < limit && waiters.isNotEmpty()) {
+                    val next = waiters.removeFirst()
+                    if (!next.isCancelled) {
+                        inUse++
+                        toWake.add(next)
+                    }
+                }
+            }
+            toWake.forEach { waiter ->
+                if (!waiter.complete(Unit)) {
+                    release()
+                }
+            }
+        }
+
+        suspend fun <T> withPermit(block: suspend () -> T): T {
+            acquire()
+            return try {
+                block()
+            } finally {
+                release()
+            }
+        }
+
+        private suspend fun acquire() {
+            val waiter =
+                synchronized(lock) {
+                    if (inUse < limit && waiters.isEmpty()) {
+                        inUse++
+                        return
+                    }
+                    CompletableDeferred<Unit>().also { waiters.addLast(it) }
+                }
+            try {
+                waiter.await()
+            } catch (e: CancellationException) {
+                val grantedBeforeCancel =
+                    synchronized(lock) {
+                        if (waiters.remove(waiter)) {
+                            false
+                        } else {
+                            waiter.isCompleted && !waiter.isCancelled
+                        }
+                    }
+                if (grantedBeforeCancel) {
+                    release()
+                }
+                throw e
+            }
+        }
+
+        private fun release() {
+            var nextToWake: CompletableDeferred<Unit>? = null
+            synchronized(lock) {
+                inUse--
+                while (inUse < limit && waiters.isNotEmpty()) {
+                    val candidate = waiters.removeFirst()
+                    if (!candidate.isCancelled) {
+                        inUse++
+                        nextToWake = candidate
+                        break
+                    }
+                }
+            }
+            val wake = nextToWake
+            if (wake != null && !wake.complete(Unit)) {
+                release()
+            }
+        }
     }
 
     companion object {

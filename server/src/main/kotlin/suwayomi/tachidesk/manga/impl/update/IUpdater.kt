@@ -48,6 +48,25 @@ interface IUpdater {
     val statusEmissions: Flow<UpdateStatusEmission>
         get() = status.map { UpdateStatusEmission(it, emptyList(), snapshotEpoch = it.sequence) }
 
+    /**
+     * Komu: atomically registers [listener] for every subsequent status
+     * publication and returns the opening snapshot paired with an unsubscribe
+     * handle. Listeners run inside the updater's publication ordering point and
+     * must be non-blocking.
+     */
+    fun subscribeStatusEmissions(
+        listener: (UpdateStatusEmission) -> Unit,
+    ): Pair<UpdateStatusEmission, () -> Unit> = currentStatusEmission() to {}
+
+    /**
+     * Komu: invokes [deliver] with the latest published snapshot at the exact
+     * same ordering point as status publications, so a `STATUS` response is
+     * strictly ordered against all earlier and later emissions.
+     */
+    fun captureStatusForListener(deliver: (UpdateStatusEmission) -> Unit) {
+        deliver(currentStatusEmission())
+    }
+
     /** Komu: the latest published [UpdateStatusEmission]. */
     fun currentStatusEmission(): UpdateStatusEmission =
         UpdateStatusEmission(statusDeprecated.value, emptyList(), snapshotEpoch = statusDeprecated.value.sequence)

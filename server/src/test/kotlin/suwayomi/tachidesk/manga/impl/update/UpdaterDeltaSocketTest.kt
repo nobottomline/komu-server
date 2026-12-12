@@ -571,4 +571,130 @@ class UpdaterDeltaSocketTest : ApplicationTest() {
             failCallback.get().fail(IOException("broken pipe"))
             assertFailsWith<IOException> { withTimeout(5_000) { failedWrite.await() } }
         }
+
+    @Test
+    fun `stalled client overflowing protected STATUS cap is evicted without blocking healthy sibling`() {
+        val updater = Injekt.get<IUpdater>() as Updater
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>().also { releases += it }
+        val sourceId = register(gatedSource(81_006L, entered, release))
+        val cats = category(sourceId, "Slow Evict Title")
+
+        val unblockSlow = CountDownLatch(1)
+        val slowPaused = CountDownLatch(1)
+        val slowCtx = mockk<WsContext>(relaxed = true)
+        every { slowCtx.sessionId() } returns "slow-evict"
+        every { slowCtx.queryParam("mode") } returns "delta"
+        every { slowCtx.send(any<Any>()) } answers {
+            slowPaused.countDown()
+            unblockSlow.await(10, TimeUnit.SECONDS)
+        }
+        connected += slowCtx
+
+        val (healthyCtx, healthyFrames) = client("healthy-sibling", mode = "delta")
+
+        UpdaterSocket.addClient(slowCtx)
+        UpdaterSocket.addClient(healthyCtx)
+        assertTrue(slowPaused.await(10, TimeUnit.SECONDS))
+        waitFor { healthyFrames.isNotEmpty() }
+
+        // Flood 65 STATUS commands on the stalled client -> exceeds strict cap (64) and evicts ONLY the stalled client.
+        repeat(UpdaterSocket.CLIENT_QUEUE_CAPACITY + 1) {
+            UpdaterSocket.handleRequest(statusMessage("slow-evict", mode = "delta"))
+        }
+        waitFor { !UpdaterSocket.hasActiveSession("slow-evict") }
+        assertTrue(UpdaterSocket.hasActiveSession("healthy-sibling"))
+
+        // While the evicted client's transport was blocked, the healthy sibling still receives CANCELLING -> CANCELLED.
+        val runId = updater.startLibraryUpdate(cats, clear = true, forceAll = true)
+        runBlocking { withTimeout(10_000) { entered.await() } }
+        updater.stopLibraryUpdate(runId)
+        waitFor {
+            healthyFrames
+                .filterIsInstance<UpdateStatusDeltaFrame>()
+                .any { it.runId == runId && it.runState == UpdateRunState.CANCELLED }
+        }
+        val healthyStates = healthyFrames.filterIsInstance<UpdateStatusDeltaFrame>().filter { it.runId == runId }.map { it.runState }
+        assertTrue(UpdateRunState.CANCELLING in healthyStates)
+        assertTrue(UpdateRunState.CANCELLED in healthyStates)
+        unblockSlow.countDown()
+    }
+
+    @Test
+    fun `client queue full of protected events retains latest trailing progress and signals overflow on next protected event`() =
+        runBlocking {
+            val queue = UpdaterSocket.ClientEventQueue(capacity = 4)
+
+            fun emission(
+                seq: Long,
+                state: UpdateRunState,
+                protected: Boolean,
+            ) = UpdateStatusEmission(
+                status = UpdateStatus(running = !state.isTerminal, runId = "r-cap", runState = state, sequence = seq),
+                changedJobs = emptyList(),
+                snapshotEpoch = 1L,
+                isProtectedTransition = protected,
+            )
+
+            repeat(4) { idx ->
+                val result =
+                    queue.enqueue(
+                        UpdaterSocket.ClientEvent.StatusSnapshot(
+                            emission(idx.toLong() + 1L, UpdateRunState.RUNNING, protected = false),
+                        ),
+                    )
+                assertEquals(UpdaterSocket.EnqueueResult.ENQUEUED, result)
+            }
+
+            // Ordinary progress frame when full of protected events is preserved in trailing slot.
+            assertEquals(
+                UpdaterSocket.EnqueueResult.ENQUEUED,
+                queue.enqueue(UpdaterSocket.ClientEvent.Emission(emission(10L, UpdateRunState.RUNNING, protected = false))),
+            )
+
+            // A 5th protected event overflows the strict hard cap.
+            assertEquals(
+                UpdaterSocket.EnqueueResult.PROTECTED_OVERFLOW,
+                queue.enqueue(
+                    UpdaterSocket.ClientEvent.StatusSnapshot(
+                        emission(11L, UpdateRunState.CANCELLED, protected = true),
+                    ),
+                ),
+            )
+
+            // Draining delivers the 4 protected snapshots followed by the latest trailing progress frame (seq 10).
+            val drained = (1..5).map { assertNotNull(queue.dequeue()) }
+            queue.close()
+            assertEquals(listOf(1L, 2L, 3L, 4L, 10L), drained.map { it.sequence })
+        }
+
+    @Test
+    fun `replacing an empty run immediately after COMPLETED still delivers COMPLETED to connected socket`() {
+        val updater = Injekt.get<IUpdater>() as Updater
+        val emptyCatId = Category.createCategory("Empty Replace Fixture")
+        categories += emptyCatId
+        val emptyCats = listOf(assertNotNull(Category.getCategoryById(emptyCatId)))
+
+        val (deltaCtx, deltaFrames) = client("delta-replace-empty", mode = "delta")
+        UpdaterSocket.addClient(deltaCtx)
+        waitFor { deltaFrames.isNotEmpty() }
+
+        val firstRunId = updater.startLibraryUpdate(emptyCats, clear = true, forceAll = true)
+        waitFor {
+            updater.statusDeprecated.value.runId == firstRunId &&
+                updater.statusDeprecated.value.runState == UpdateRunState.COMPLETED
+        }
+        val secondRunId = updater.startLibraryUpdate(emptyCats, clear = true, forceAll = true)
+
+        waitFor {
+            deltaFrames
+                .filterIsInstance<UpdateStatusDeltaFrame>()
+                .any { it.runId == secondRunId && it.runState == UpdateRunState.COMPLETED }
+        }
+        val firstCompleted =
+            deltaFrames
+                .filterIsInstance<UpdateStatusDeltaFrame>()
+                .any { it.runId == firstRunId && it.runState == UpdateRunState.COMPLETED }
+        assertTrue(firstCompleted, "first run's COMPLETED must reach connected clients even when immediately replaced")
+    }
 }
