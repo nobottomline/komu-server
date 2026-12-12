@@ -142,6 +142,7 @@ object PackageTools {
         className: String,
     ): Any =
         ExtensionRuntimeRegistry.withLock {
+            ExtensionCryptoProvider.ensureInstalled()
             try {
                 val key = jar.toAbsolutePath().normalize().toString()
                 logger.debug { "loading jar with path: $key" }

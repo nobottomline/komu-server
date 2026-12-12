@@ -6,8 +6,22 @@ import kotlinx.serialization.json.Json
 import java.util.Locale
 
 object LocalizationHelper {
-    // Supported language codes (lowercase)
-    private var supportedLocales = emptyList<Locale>()
+    // Supported language codes (lowercase), loaded lazily on first locale lookup.
+    private val supportedLocalesLazy =
+        lazy {
+            val languages =
+                Json
+                    .decodeFromString<Languages>(
+                        MR.files.languages_json.readText(),
+                    ).langs
+            languages.map { Locale.forLanguageTag(it) }
+        }
+
+    private val locales: List<Locale>
+        get() = supportedLocalesLazy.value
+
+    internal val isLoaded: Boolean
+        get() = supportedLocalesLazy.isInitialized()
 
     @Serializable
     data class Languages(
@@ -15,22 +29,17 @@ object LocalizationHelper {
     )
 
     fun initialize() {
-        val languages =
-            Json
-                .decodeFromString<Languages>(
-                    MR.files.languages_json.readText(),
-                ).langs
-        supportedLocales = languages.map { Locale.forLanguageTag(it) }
+        // No-op: locales initializes lazily on first use.
     }
 
-    fun getSupportedLocales(): List<String> = supportedLocales.map { it.displayLanguage }
+    fun getSupportedLocales(): List<String> = locales.map { it.displayLanguage }
 
     fun ctxToLocale(
         ctx: Context,
         langParam: String? = null,
     ): Locale {
         langParam?.trim()?.takeIf { it.isNotBlank() }?.lowercase()?.let {
-            val locale = Locale.forLanguageTag(it).takeIf { it in supportedLocales }
+            val locale = Locale.forLanguageTag(it).takeIf { it in locales }
             if (locale != null) {
                 return locale
             }
@@ -39,7 +48,7 @@ object LocalizationHelper {
         return if (headerLang == null || headerLang.isEmpty()) {
             Locale.getDefault()
         } else {
-            Locale.lookup(Locale.LanguageRange.parse(headerLang), supportedLocales) ?: Locale.getDefault()
+            Locale.lookup(Locale.LanguageRange.parse(headerLang), locales) ?: Locale.getDefault()
         }
     }
 }

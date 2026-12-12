@@ -589,7 +589,15 @@ object Extension {
         }
     }
 
-    internal fun recoverPendingActivations(): ExtensionActivationJournal.RecoveryReport {
+    internal data class ActivationRecoveryResult(
+        val report: ExtensionActivationJournal.RecoveryReport,
+        val staleMarkersDeleted: Int,
+    ) {
+        val didMutate: Boolean
+            get() = report.rolledBack > 0 || report.finalized > 0 || staleMarkersDeleted > 0
+    }
+
+    internal fun recoverPendingActivations(): ActivationRecoveryResult {
         val journal = ExtensionActivationJournal(Path(applicationDirs.extensionsRoot))
         val current = activationDatabaseIdentity()
         val report =
@@ -610,16 +618,19 @@ object Extension {
         // deletion but before marker cleanup. With no remaining journal it is
         // no longer part of a recoverable operation and can be swept safely.
         val liveMarkers = journal.loadAll().map { it.record.markerKey }.toSet()
-        transaction {
-            ExtensionActivationMarkerTable
-                .selectAll()
-                .map { it[ExtensionActivationMarkerTable.markerKey] }
-                .filter { it.startsWith(ExtensionActivationJournal.MARKER_PREFIX) && it !in liveMarkers }
-                .forEach { staleMarker ->
-                    ExtensionActivationMarkerTable.deleteWhere { markerKey eq staleMarker }
-                }
-        }
-        return report
+        val staleMarkersDeleted =
+            transaction {
+                var deleted = 0
+                ExtensionActivationMarkerTable
+                    .selectAll()
+                    .map { it[ExtensionActivationMarkerTable.markerKey] }
+                    .filter { it.startsWith(ExtensionActivationJournal.MARKER_PREFIX) && it !in liveMarkers }
+                    .forEach { staleMarker ->
+                        deleted += ExtensionActivationMarkerTable.deleteWhere { markerKey eq staleMarker }
+                    }
+                deleted
+            }
+        return ActivationRecoveryResult(report, staleMarkersDeleted)
     }
 
     private fun isActivationMarkerPresent(markerKey: String): Boolean =

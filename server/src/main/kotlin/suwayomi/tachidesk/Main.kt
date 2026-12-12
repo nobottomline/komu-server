@@ -13,16 +13,21 @@ import suwayomi.tachidesk.server.EmbeddedRuntimePlatform
 import suwayomi.tachidesk.server.JavalinSetup.javalinSetup
 import suwayomi.tachidesk.server.JavalinSetup.javalinStartSocket
 import suwayomi.tachidesk.server.JavalinSetup.javalinStopSocket
+import suwayomi.tachidesk.server.StartupPhaseTimer
 import suwayomi.tachidesk.server.applicationSetup
 
 fun main(args: Array<String>) {
+    val startupTimer = StartupPhaseTimer()
     EmbeddedSessionCapability.initialize(args)
     // Trigger graphql schema generation as early as possible, takes multiple seconds, delaying the javalin startup otherwise
     if (EmbeddedRuntimePlatform.supportsClasspathScanning()) {
         GraphQLSchemaProvider.init()
     }
-    applicationSetup()
-    javalinSetup()
+    applicationSetup(startupTimer)
+    startupTimer.measure("javalin") {
+        javalinSetup()
+    }
+    startupTimer.logSummary()
 }
 
 /** Re-opens only Jetty's listener when the iOS host returns to foreground. */

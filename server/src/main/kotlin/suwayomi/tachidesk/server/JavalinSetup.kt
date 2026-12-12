@@ -25,6 +25,7 @@ import io.javalin.http.NotFoundResponse
 import io.javalin.http.RedirectResponse
 import io.javalin.http.UnauthorizedResponse
 import io.javalin.json.JavalinJackson3
+import io.javalin.rendering.FileRenderer
 import io.javalin.rendering.template.JavalinJte
 import io.javalin.websocket.WsContext
 import jakarta.servlet.ServletException
@@ -74,15 +75,41 @@ object JavalinSetup {
 
     fun <T> future(block: suspend CoroutineScope.() -> T): CompletableFuture<T> = scope.future(block = block)
 
+    internal fun shouldSkipEagerWebUISetup(
+        isIOS: Boolean = EmbeddedRuntimePlatform.isIOS(),
+        webUIEnabled: Boolean = serverConfig.webUIEnabled.value,
+    ): Boolean = isIOS && !webUIEnabled
+
+    internal class LazyJteFileRenderer(
+        private val createDelegate: () -> FileRenderer = {
+            JavalinJte(TemplateEngine.createPrecompiled(ContentType.Html))
+        },
+    ) : FileRenderer {
+        private val delegate: FileRenderer by lazy(createDelegate)
+
+        override fun render(
+            filePath: String,
+            model: Map<String, Any?>,
+            context: Context,
+        ): String = delegate.render(filePath, model, context)
+    }
+
     fun javalinSetup() {
+        val skipEagerWebUI = shouldSkipEagerWebUISetup()
         val app =
             Javalin.start { config ->
-                val templateEngine = TemplateEngine.createPrecompiled(ContentType.Html)
-                config.fileRenderer(JavalinJte(templateEngine))
+                if (skipEagerWebUI) {
+                    config.fileRenderer(LazyJteFileRenderer())
+                } else {
+                    val templateEngine = TemplateEngine.createPrecompiled(ContentType.Html)
+                    config.fileRenderer(JavalinJte(templateEngine))
+                }
 
                 config.jsonMapper(JavalinJackson3())
 
-                WebInterfaceManager.setup(config)
+                if (!skipEagerWebUI) {
+                    WebInterfaceManager.setup(config)
+                }
 
                 // config.registerPlugin(OpenApiPlugin(getOpenApiOptions()))
 
@@ -187,7 +214,7 @@ object JavalinSetup {
                                 }
                         }.trimEnd()
                     }
-                    if (serverConfig.initialOpenInBrowserEnabled.value) {
+                    if (!skipEagerWebUI && serverConfig.initialOpenInBrowserEnabled.value) {
                         scope.launch {
                             withTimeoutOrNull(10.seconds) {
                                 WebInterfaceManager.isSetupComplete.first { it }

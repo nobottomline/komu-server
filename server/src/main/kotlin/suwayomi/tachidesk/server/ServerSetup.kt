@@ -28,7 +28,6 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.cef.network.CefCookieManager
 import org.koin.core.context.startKoin
 import org.koin.core.module.Module
@@ -75,7 +74,6 @@ import java.io.File
 import java.io.InputStream
 import java.net.Authenticator
 import java.net.PasswordAuthentication
-import java.security.Security
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.util.Locale
@@ -158,7 +156,6 @@ fun serverModule(applicationDirs: ApplicationDirs): Module =
         single<JsonMapper> { JavalinJackson3() }
     }
 
-@OptIn(DelicateCoroutinesApi::class)
 /**
  * Komu (review 5): creates `server.conf` from [reference] only when it is
  * absent (`ENOENT`), exclusively; otherwise [update] migrates it, which
@@ -176,228 +173,254 @@ internal fun prepareServerConfFile(
 }
 
 fun applicationSetup() {
-    Thread.setDefaultUncaughtExceptionHandler { _, throwable ->
-        KotlinLogging.logger {}.error(throwable) { "unhandled exception" }
-    }
+    applicationSetup(StartupPhaseTimer())
+}
 
-    val mainLoop = LooperThread()
-    mainLoop.start()
+@OptIn(DelicateCoroutinesApi::class)
+internal fun applicationSetup(startupTimer: StartupPhaseTimer) {
+    val applicationDirs =
+        startupTimer.measure("config") {
+            Thread.setDefaultUncaughtExceptionHandler { _, throwable ->
+                KotlinLogging.logger {}.error(throwable) { "unhandled exception" }
+            }
 
-    // register Tachidesk's config which is dubbed "ServerConfig"
-    ConfigTypeRegistration.registerCustomTypes()
-    GlobalConfigManager.registerModule(
-        ServerConfig.register { GlobalConfigManager.config },
-    )
+            val mainLoop = LooperThread()
+            mainLoop.start()
 
-    // Application dirs
-    val applicationDirs = ApplicationDirs()
+            // register Tachidesk's config which is dubbed "ServerConfig"
+            ConfigTypeRegistration.registerCustomTypes()
+            GlobalConfigManager.registerModule(
+                ServerConfig.register { GlobalConfigManager.config },
+            )
 
-    initLoggerConfig(
-        applicationDirs.dataRoot,
-        serverConfig.maxLogFiles.value,
-        serverConfig.maxLogFileSize.value,
-        serverConfig.maxLogFolderSize.value,
-    )
+            // Application dirs
+            val dirs = ApplicationDirs()
 
-    serverConfig.subscribeTo(
-        combine(
-            serverConfig.maxLogFiles,
-            serverConfig.maxLogFileSize,
-            serverConfig.maxLogFolderSize,
-        ) { maxLogFiles, maxLogFileSize, maxLogFolderSize ->
-            Triple(maxLogFiles, maxLogFileSize, maxLogFolderSize)
-        }.distinctUntilChanged(),
-        { (maxLogFiles, maxLogFileSize, maxLogFolderSize) ->
+            initLoggerConfig(
+                dirs.dataRoot,
+                serverConfig.maxLogFiles.value,
+                serverConfig.maxLogFileSize.value,
+                serverConfig.maxLogFolderSize.value,
+            )
+
+            serverConfig.subscribeTo(
+                combine(
+                    serverConfig.maxLogFiles,
+                    serverConfig.maxLogFileSize,
+                    serverConfig.maxLogFolderSize,
+                ) { maxLogFiles, maxLogFileSize, maxLogFolderSize ->
+                    Triple(maxLogFiles, maxLogFileSize, maxLogFolderSize)
+                }.distinctUntilChanged(),
+                { (maxLogFiles, maxLogFileSize, maxLogFolderSize) ->
+                    logger.debug {
+                        "updateFileAppender: maxLogFiles= $maxLogFiles, maxLogFileSize= $maxLogFileSize, maxLogFolderSize= $maxLogFolderSize"
+                    }
+                    updateFileAppender(maxLogFiles, maxLogFileSize, maxLogFolderSize)
+                },
+            )
+
+            setupLogLevelUpdating(serverConfig.debugLogsEnabled, listOf(BASE_LOGGER_NAME))
+
+            logger.info { "Running Suwayomi-Server ${BuildConfig.VERSION}" }
+
+            if (ExtensionInstallArtifactPolicy.publishedDirectJarEnabled()) {
+                logger.warn { "Authenticated published direct-JAR installation is explicitly enabled" }
+            }
+
+            if (EmbeddedRuntimePlatform.isIOS()) {
+                val nativeArtifactStatus = NativeArtifactRuntimeProbe.probe()
+                if (nativeArtifactStatus.available) {
+                    logger.info {
+                        "Native extension artifact transport is available: " +
+                            "abi=${nativeArtifactStatus.actualAbiVersion}, " +
+                            "temporaryRootVerified=${nativeArtifactStatus.temporaryRootVerified}"
+                    }
+                } else {
+                    logger.warn {
+                        "Native extension artifact transport is unavailable: " +
+                            "expectedAbi=${nativeArtifactStatus.expectedAbiVersion}, " +
+                            "actualAbi=${nativeArtifactStatus.actualAbiVersion}, " +
+                            "temporaryRootVerified=${nativeArtifactStatus.temporaryRootVerified}, " +
+                            "failureType=${nativeArtifactStatus.failureType}"
+                    }
+                }
+                runNativeArtifactDiagnosticIfConfigured()
+            }
+
             logger.debug {
-                "updateFileAppender: maxLogFiles= $maxLogFiles, maxLogFileSize= $maxLogFileSize, maxLogFolderSize= $maxLogFolderSize"
+                "Loaded config:\n" +
+                    GlobalConfigManager
+                        .getRedactedConfig(
+                            SettingsRegistry
+                                .getAll()
+                                .filter { !it.value.privacySafe }
+                                .keys
+                                .toList(),
+                        ).root()
+                        .render(ConfigRenderOptions.concise().setFormatted(true))
             }
-            updateFileAppender(maxLogFiles, maxLogFileSize, maxLogFolderSize)
-        },
-    )
 
-    setupLogLevelUpdating(serverConfig.debugLogsEnabled, listOf(BASE_LOGGER_NAME))
+            logger.debug { "Data Root directory is set to: ${dirs.dataRoot}" }
 
-    logger.info { "Running Suwayomi-Server ${BuildConfig.VERSION}" }
+            // Migrate Directories from old versions
+            File("$ApplicationRootDir/manga-thumbnails").renameTo(dirs.tempThumbnailCacheRoot)
+            File("$ApplicationRootDir/manga-local").renameTo(dirs.localMangaRoot)
+            File("$ApplicationRootDir/anime-thumbnails").delete()
 
-    if (ExtensionInstallArtifactPolicy.publishedDirectJarEnabled()) {
-        logger.warn { "Authenticated published direct-JAR installation is explicitly enabled" }
-    }
+            // make dirs we need
+            listOf(
+                dirs.dataRoot,
+                dirs.extensionsRoot,
+                dirs.extensionsRoot + "/icon",
+                dirs.tempThumbnailCacheRoot,
+                dirs.downloadsRoot,
+                dirs.localMangaRoot,
+            ).forEach { File(it).mkdirs() }
 
-    if (EmbeddedRuntimePlatform.isIOS()) {
-        val nativeArtifactStatus = NativeArtifactRuntimeProbe.probe()
-        if (nativeArtifactStatus.available) {
-            logger.info {
-                "Native extension artifact transport is available: " +
-                    "abi=${nativeArtifactStatus.actualAbiVersion}, " +
-                    "temporaryRootVerified=${nativeArtifactStatus.temporaryRootVerified}"
-            }
-        } else {
-            logger.warn {
-                "Native extension artifact transport is unavailable: " +
-                    "expectedAbi=${nativeArtifactStatus.expectedAbiVersion}, " +
-                    "actualAbi=${nativeArtifactStatus.actualAbiVersion}, " +
-                    "temporaryRootVerified=${nativeArtifactStatus.temporaryRootVerified}, " +
-                    "failureType=${nativeArtifactStatus.failureType}"
-            }
+            // Komu (ADR-0084 Review 5): staged cover files a killed process left behind.
+            app.komu.covers.CoverStaging.sweepAtStartup(
+                listOf(File(dirs.tempThumbnailCacheRoot), File(dirs.thumbnailDownloadsRoot)),
+            )
+
+            dirs
         }
-        runNativeArtifactDiagnosticIfConfigured()
-    }
-
-    logger.debug {
-        "Loaded config:\n" +
-            GlobalConfigManager
-                .getRedactedConfig(
-                    SettingsRegistry
-                        .getAll()
-                        .filter { !it.value.privacySafe }
-                        .keys
-                        .toList(),
-                ).root()
-                .render(ConfigRenderOptions.concise().setFormatted(true))
-    }
-
-    logger.debug { "Data Root directory is set to: ${applicationDirs.dataRoot}" }
-
-    // Migrate Directories from old versions
-    File("$ApplicationRootDir/manga-thumbnails").renameTo(applicationDirs.tempThumbnailCacheRoot)
-    File("$ApplicationRootDir/manga-local").renameTo(applicationDirs.localMangaRoot)
-    File("$ApplicationRootDir/anime-thumbnails").delete()
-
-    // make dirs we need
-    listOf(
-        applicationDirs.dataRoot,
-        applicationDirs.extensionsRoot,
-        applicationDirs.extensionsRoot + "/icon",
-        applicationDirs.tempThumbnailCacheRoot,
-        applicationDirs.downloadsRoot,
-        applicationDirs.localMangaRoot,
-    ).forEach { File(it).mkdirs() }
-
-    // Komu (ADR-0084 Review 5): staged cover files a killed process left behind.
-    app.komu.covers.CoverStaging.sweepAtStartup(
-        listOf(File(applicationDirs.tempThumbnailCacheRoot), File(applicationDirs.thumbnailDownloadsRoot)),
-    )
 
     // initialize Koin modules
-    val app = App()
-    startKoin {
-        modules(
-            createAppModule(app),
-            androidCompatModule(),
-            configManagerModule(),
-            serverModule(applicationDirs),
-            module {
-                single<KcefWebViewProvider.InitBrowserHandler> {
-                    object : KcefWebViewProvider.InitBrowserHandler {
-                        override fun init(provider: KcefWebViewProvider) {
-                            val networkHelper = Injekt.get<NetworkHelper>()
-                            val logger = KotlinLogging.logger {}
-                            logger.info { "Start loading cookies" }
-                            CefCookieManager.getGlobalManager().apply {
-                                val cookies = networkHelper.cookieStore.getStoredCookies()
-                                for (cookie in cookies) {
-                                    try {
-                                        if (!setCookie(
-                                                "https://" + cookie.domain,
-                                                cookie.toCefCookie(),
-                                            )
-                                        ) {
-                                            throw Exception()
+    val app =
+        startupTimer.measure("koin") {
+            val instance = App()
+            startKoin {
+                modules(
+                    createAppModule(instance),
+                    androidCompatModule(),
+                    configManagerModule(),
+                    serverModule(applicationDirs),
+                    module {
+                        single<KcefWebViewProvider.InitBrowserHandler> {
+                            object : KcefWebViewProvider.InitBrowserHandler {
+                                override fun init(provider: KcefWebViewProvider) {
+                                    val networkHelper = Injekt.get<NetworkHelper>()
+                                    val logger = KotlinLogging.logger {}
+                                    logger.info { "Start loading cookies" }
+                                    CefCookieManager.getGlobalManager().apply {
+                                        val cookies = networkHelper.cookieStore.getStoredCookies()
+                                        for (cookie in cookies) {
+                                            try {
+                                                if (!setCookie(
+                                                        "https://" + cookie.domain,
+                                                        cookie.toCefCookie(),
+                                                    )
+                                                ) {
+                                                    throw Exception()
+                                                }
+                                            } catch (e: Exception) {
+                                                logger.warn(e) { "Loading cookie ${cookie.name} failed" }
+                                            }
                                         }
-                                    } catch (e: Exception) {
-                                        logger.warn(e) { "Loading cookie ${cookie.name} failed" }
                                     }
                                 }
                             }
                         }
-                    }
-                }
-            },
-        )
+                    },
+                )
+            }
+
+            // Make sure only one instance of the app is running
+            handleAppMutex()
+            instance
+        }
+
+    startupTimer.measure("androidCompat") {
+        // Load Android compatibility dependencies
+        AndroidCompatInitializer().init()
+        // start app
+        androidCompat.startApp(app)
+
+        // Initialize NetworkHelper early
+        Injekt
+            .get<NetworkHelper>()
+            .userAgentFlow
+            .onEach { System.setProperty("http.agent", it) }
+            .launchIn(GlobalScope)
     }
 
-    // Make sure only one instance of the app is running
-    handleAppMutex()
-
-    // Load Android compatibility dependencies
-    AndroidCompatInitializer().init()
-    // start app
-    androidCompat.startApp(app)
-
-    // Initialize NetworkHelper early
-    Injekt
-        .get<NetworkHelper>()
-        .userAgentFlow
-        .onEach { System.setProperty("http.agent", it) }
-        .launchIn(GlobalScope)
-
-    // create or update conf file if doesn't exist
-    try {
-        prepareServerConfFile(
-            file = Paths.get(applicationDirs.dataRoot, "server.conf"),
-            reference = { JavalinSetup::class.java.getResourceAsStream("/server-reference.conf")!! },
-            update = {
-                // make sure the user config file is up-to-date
-                GlobalConfigManager.updateUserConfig {
-                    try {
-                        migrateConfig(this, it)
-                    } catch (e: Throwable) {
-                        logger.error(e) { "Failed to migrate config" }
-                        shutdownApp(ExitCode.ConfigMigrationFailure)
-                        throw e
+    startupTimer.measure("conf") {
+        // create or update conf file if doesn't exist
+        try {
+            prepareServerConfFile(
+                file = Paths.get(applicationDirs.dataRoot, "server.conf"),
+                reference = { JavalinSetup::class.java.getResourceAsStream("/server-reference.conf")!! },
+                update = {
+                    // make sure the user config file is up-to-date
+                    GlobalConfigManager.updateUserConfig {
+                        try {
+                            migrateConfig(this, it)
+                        } catch (e: Throwable) {
+                            logger.error(e) { "Failed to migrate config" }
+                            shutdownApp(ExitCode.ConfigMigrationFailure)
+                            throw e
+                        }
                     }
+                },
+            )
+        } catch (e: Exception) {
+            logger.error(e) { "Exception while creating initial server.conf" }
+            shutdownApp(ExitCode.SetupConfFileFailed)
+        }
+
+        // copy local source icon
+        try {
+            val localSourceIconFile = File("${applicationDirs.extensionsRoot}/icon/localSource.png")
+            if (!localSourceIconFile.exists()) {
+                JavalinSetup::class.java.getResourceAsStream("/icon/localSource.png").use { input ->
+                    localSourceIconFile.outputStream().use { output -> input.copyTo(output) }
                 }
-            },
-        )
-    } catch (e: Exception) {
-        logger.error(e) { "Exception while creating initial server.conf" }
-        shutdownApp(ExitCode.SetupConfFileFailed)
+            }
+        } catch (e: Exception) {
+            logger.error(e) { "Exception while copying Local source's icon" }
+            shutdownApp(ExitCode.LocalSourceIconCopyFailure)
+        }
+
+        // fixes #119 , ref:
+        // https://github.com/Suwayomi/Suwayomi-Server/issues/119#issuecomment-894681292 , source Id
+        // calculation depends on String.lowercase()
+        Locale.setDefault(Locale.ENGLISH)
+
+        // LocalizationHelper initializes lazily on first locale lookup.
+        LocalizationHelper.initialize()
     }
 
-    // copy local source icon
-    try {
-        val localSourceIconFile = File("${applicationDirs.extensionsRoot}/icon/localSource.png")
-        if (!localSourceIconFile.exists()) {
-            JavalinSetup::class.java.getResourceAsStream("/icon/localSource.png").use { input ->
-                localSourceIconFile.outputStream().use { output -> input.copyTo(output) }
+    val dbOrRecoveryMutated =
+        startupTimer.measure("db") {
+            val migrationsMutated =
+                runBlocking {
+                    runMigrations(applicationDirs) {
+                        databaseUp()
+                    }
+                }
+            val recoveryMutated = recoverExtensionActivations()
+            migrationsMutated || recoveryMutated
+        }
+
+    val localSourceMutated =
+        startupTimer.measure("localSource") {
+            try {
+                LocalSource.register()
+            } catch (e: Exception) {
+                logger.error(e) { "Failed to setup LocalSource" }
+                shutdownApp(ExitCode.LocalSourceSetupFailure)
+                true
             }
         }
-    } catch (e: Exception) {
-        logger.error(e) { "Exception while copying Local source's icon" }
-        shutdownApp(ExitCode.LocalSourceIconCopyFailure)
-    }
-
-    // fixes #119 , ref:
-    // https://github.com/Suwayomi/Suwayomi-Server/issues/119#issuecomment-894681292 , source Id
-    // calculation depends on String.lowercase()
-    Locale.setDefault(Locale.ENGLISH)
-
-    // Initialize the localization service
-    LocalizationHelper.initialize()
-    logger.debug {
-        "Localization service initialized. Supported languages: ${LocalizationHelper.getSupportedLocales()}"
-    }
-
-    runBlocking {
-        runMigrations(applicationDirs) {
-            databaseUp()
-        }
-    }
-    recoverExtensionActivations()
-
-    try {
-        LocalSource.register()
-    } catch (e: Exception) {
-        logger.error(e) { "Failed to setup LocalSource" }
-        shutdownApp(ExitCode.LocalSourceSetupFailure)
-    }
 
     // Komu: the migrated library is durable; the iOS host may commit it.
-    try {
-        LibraryCommitGate.publishPrepared()
-    } catch (e: Throwable) {
-        logger.error(e) { "Could not make the migrated library durable" }
-        shutdownApp(ExitCode.LibraryCommitFailure)
+    startupTimer.measure("checkpoint") {
+        try {
+            LibraryCommitGate.publishPrepared(didMutate = dbOrRecoveryMutated || localSourceMutated)
+        } catch (e: Throwable) {
+            logger.error(e) { "Could not make the migrated library durable" }
+            shutdownApp(ExitCode.LibraryCommitFailure)
+        }
     }
 
     serverConfig.subscribeTo(
@@ -503,8 +526,7 @@ fun applicationSetup() {
         ignoreInitialValue = false,
     )
 
-    // AES/CBC/PKCS7Padding Cypher provider for zh.copymanga
-    Security.addProvider(BouncyCastleProvider())
+    // BouncyCastleProvider is registered lazily in ExtensionCryptoProvider on first extension load.
 
     // Komu: background work that changes shared data (backups and their
     // purge, downloads) or must not run on a library the host may still
@@ -579,16 +601,20 @@ private fun runNativeArtifactDiagnosticIfConfigured() {
         }
 }
 
-private fun recoverExtensionActivations() {
+private fun recoverExtensionActivations(): Boolean =
     try {
-        val report = Extension.recoverPendingActivations()
-        if (report.rolledBack > 0 || report.finalized > 0) {
+        val result = Extension.recoverPendingActivations()
+        if (result.didMutate) {
             logger.info {
-                "Recovered extension activations: rolledBack=${report.rolledBack}, finalized=${report.finalized}"
+                "Recovered extension activations: " +
+                    "rolledBack=${result.report.rolledBack}, " +
+                    "finalized=${result.report.finalized}, " +
+                    "staleMarkersDeleted=${result.staleMarkersDeleted}"
             }
         }
+        result.didMutate
     } catch (error: Throwable) {
         logger.error(error) { "Extension activation recovery failed; refusing to load extension code" }
         shutdownApp(ExitCode.ExtensionActivationRecoveryFailure)
+        true
     }
-}

@@ -52,16 +52,35 @@ object LibraryCommitGate {
 
     internal var pollMillis = 250L
 
+    internal const val MIGRATING_PROPERTY = "komu.library.migrating"
+
+    internal fun isMigratingLaunch(propertyValue: String? = System.getProperty(MIGRATING_PROPERTY)): Boolean =
+        propertyValue.equals("true", ignoreCase = true)
+
     /**
-     * Makes the database durable and reports it to the host. Throws when the
-     * checkpoint or the report fails: the caller must not go on as if the
-     * library could be committed.
+     * Makes the database durable when startup mutated it or the host launched a
+     * copy-on-migrate directory, then reports readiness to the host.
+     *
+     * Defaults [didMutate] to `true` so callers that do not track startup writes
+     * remain fail-safe. Throws when the checkpoint or the report fails: the
+     * caller must not go on as if the library could be committed.
      */
-    fun publishPrepared(checkpoint: () -> Unit = ::checkpointSync) {
+    fun publishPrepared(
+        didMutate: Boolean = true,
+        isMigrating: Boolean = isMigratingLaunch(),
+        checkpoint: () -> Unit = ::checkpointSync,
+    ) {
         val host = host ?: return
-        checkpoint()
-        host.prepared()
-        logger.info { "Library prepared: migrations checkpointed and synced" }
+        if (isMigrating || didMutate) {
+            checkpoint()
+            host.prepared()
+            logger.info {
+                "Library prepared: migrations checkpointed and synced (migrating=$isMigrating, mutated=$didMutate)"
+            }
+        } else {
+            host.prepared()
+            logger.info { "Library prepared: no startup mutations, skipped CHECKPOINT SYNC" }
+        }
     }
 
     /**

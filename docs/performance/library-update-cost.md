@@ -180,19 +180,77 @@ row was then rewritten.
 
 ## Parallel sources
 
-The number of sources updated in parallel stays the existing
-`server.maxSourcesInParallel` setting (default 6, range 1–20, shared with the
-downloader). The Komu app writes it into `server.conf` before the JVM starts,
-so the iOS default belongs to the app; the desktop default is unchanged.
-Follow-up: a separate update limit, so a lower update limit does not also
-slow downloads.
+`server.maxSourcesInParallel` (default 6, range 1–20) remains the shared limit
+used by `DownloadManager`. A separate `server.maxUpdateSourcesInParallel`
+setting (`protoNumber = 98`, default `0`, range `0..20`) controls library update
+parallelism independently:
+
+- `0` inherits `server.maxSourcesInParallel` (100% backward compatible with
+  existing configs).
+- `1..20` overrides only the updater's semaphore permits without changing
+  `DownloadManager`'s concurrency, so the iOS app can cap updates (e.g. `2`)
+  without throttling multi-source downloads.
+
+## Compact update status WebSocket (`?mode=delta`)
+
+`ws /api/v1/update` accepts an opt-in `?mode=delta` query parameter:
+
+- Clients without `mode=delta` keep receiving legacy `UpdateStatus` frames
+  unchanged.
+- Every WebSocket client (both legacy and delta) now has a bounded per-client
+  FIFO send queue (`capacity = 64`, `DROP_OLDEST`). The client is registered
+  before its opening snapshot is read, and its sender coroutine delivers the
+  opening snapshot first and drops any queued emission with
+  `sequence <= lastSentSequence`. This eliminates the opening-snapshot race
+  for all clients.
+- Delta clients receive `UpdateStatusDeltaFrame` (`frameType` `"snapshot"` or
+  `"delta"`, `running`, `runId`, `runState`, `sequence`, `serverInstanceId`,
+  `counts`, `mangaStatuses`, `mangas`).
+- A `"delta"` frame is emitted **only** when the client has already received a
+  snapshot, `emission.sequence == lastSequence + 1`, `emission.snapshotEpoch`
+  is unchanged, and `emission.status.runId == lastRunId`. Any reconnect,
+  `"STATUS"` command, new run, queue clear, skipped-set replacement, non-run
+  job removal, or sequence gap (including slow-client buffer overflow) emits a
+  full `"snapshot"` resync frame so accumulated client state always equals
+  `updater.statusDeprecated.value` and `CANCELLING` / `CANCELLED` are never
+  dropped.
+
+## Embedded startup trim and tracker safety (v2.4.2502)
+
+- **MyAnimeList search NSFW policy.** `MyAnimeListApi.search(query, allowNsfw = false)`
+  omits `nsfw=true` by default; `Track.SearchInput` accepts optional
+  `allowNsfw: Boolean = false` and `Tracker.search(query, allowNsfw)` passes it
+  through while keeping single-argument `search(query)` callers unchanged.
+- **Lazy BouncyCastle registration.** `ServerSetup` no longer registers
+  `BouncyCastleProvider` eagerly at boot. `ExtensionCryptoProvider.ensureInstalled()`
+  registers it idempotently under a lock before first extension class loading in
+  `PackageTools.loadExtensionSources`, so concurrent extension loads never see a
+  partially registered provider.
+- **Lazy `LocalizationHelper`.** `supportedLocales` loads via a thread-safe
+  `lazy` delegate on first locale lookup; `initialize()` is a no-op.
+- **Skip eager WebUI/JTE on iOS when WebUI is disabled.** When
+  `EmbeddedRuntimePlatform.isIOS() && !serverConfig.webUIEnabled.value`,
+  `JavalinSetup` skips `WebInterfaceManager.setup(config)` (avoiding its
+  coroutine, caches, and update-check cron) and installs `LazyJteFileRenderer`
+  so `TemplateEngine.createPrecompiled` is deferred unless a template route is
+  actually requested.
+- **Conditional `CHECKPOINT SYNC`.** `LibraryCommitGate.publishPrepared` runs
+  `CHECKPOINT SYNC` whenever `isMigrating` (`-Dkomu.library.migrating=true`) or
+  `didMutate` (any app migration, Exposed DB migration or unverified ledger,
+  extension activation recovery / stale marker cleanup, or `LocalSource.register()`
+  DB insert) is `true`. On a verified steady-state non-migrating launch with
+  zero startup mutations, `CHECKPOINT SYNC` is skipped while `host.prepared()`
+  is still called. `didMutate` defaults to `true` so unmigrated callers stay
+  fail-safe.
+- **Startup phase timing telemetry.** `StartupPhaseTimer` logs one privacy-safe
+  `INFO` line after `javalinSetup()`:
+  `Startup phases (ms): config=… koin=… androidCompat=… conf=… db=… localSource=… checkpoint=… javalin=… total=…`.
+- **Chapter deletion dequeue overload.** `Chapter.updateChapterListDatabase`
+  now calls `DownloadManager.dequeue(DownloadManager.EnqueueInput(chapterIds = chaptersIdsToDelete))`
+  so deleted chapter IDs dequeue those exact chapters rather than matching manga IDs.
 
 ## Follow-ups
 
-- **Status frame order on a new WebSocket.** A new socket joins the
-  broadcast before its opening snapshot is sent, so a publication racing
-  the snapshot can reach it first; Komu drops the older frame by
-  `sequence`. A per-socket send queue would order them.
 - **GraphQL deltas already taken.** A delta the forwarder already took
   (for a slow subscriber) can still carry a job a stop then dropped; the
   subscriber sees the totals change without a row for it. Upstream's
@@ -221,20 +279,9 @@ slow downloads.
   title replaces its entry. Komu does not use this queue; separating it
   from the run's status would change the GraphQL contract and is left for
   an upstream-facing change.
-- **Chapter deletion and the download queue (upstream).** The chapter
-  commit calls `DownloadManager.dequeue(chaptersIdsToDelete)`, which
-  resolves to the overload taking manga ids: a removed chapter's download
-  stays queued, and queued chapters of a manga whose id equals a removed
-  chapter's id are dropped. It should be `dequeue(EnqueueInput(chapterIds = ...))`.
 - **Rx bridge and raw responses.** `awaitSingle()` goes through Rx
   `single()`, which drops a buffered value when unsubscribed between
   `onNext` and `onCompleted`. No server call site awaits a raw `Response`
   this way (they await parsed models), so nothing is leaked today; a
   closeable-aware bridge is needed before one does.
-- **Compact status frames.** Every status frame still serializes the whole
-  run (`mangaStatusMap` with every title) about once a second. The `updates`
-  delta flow already exists for the GraphQL subscription; the REST/WebSocket
-  status could carry the changed titles and counters instead, with a full
-  snapshot on connect. It changes the app's decoding contract, so it is left
-  for a coordinated app and server change.
 - **Native HTTP transport.** See `native-http-transport-evaluation.md`.

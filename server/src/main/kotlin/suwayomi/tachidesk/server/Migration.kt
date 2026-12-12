@@ -126,8 +126,9 @@ private suspend fun runMigrations(
     type: MigrationType,
     startIndex: Int,
     applicationDirs: ApplicationDirs,
-) {
+): Boolean {
     val logger = KotlinLogging.logger("Migration(type= ${type.name})")
+    var ranAny = false
     try {
         val migrations = MIGRATIONS[type].orEmpty()
 
@@ -141,6 +142,7 @@ private suspend fun runMigrations(
             }
 
             logger.info { "Running migration version $migrationVersion: $migrationName" }
+            ranAny = true
 
             migrationFunction(applicationDirs)
 
@@ -150,21 +152,23 @@ private suspend fun runMigrations(
         logger.error(e) { "Failed to run migrations" }
         shutdownApp(ExitCode.MigrationsRunFailure)
     }
+    return ranAny
 }
 
 suspend fun runMigrations(
     applicationDirs: ApplicationDirs,
-    dbStartup: () -> Unit,
-) {
+    dbStartup: () -> Boolean,
+): Boolean {
     val logger = KotlinLogging.logger("Migration")
 
     logger.info { "Running migrations, previous version $version, target version ${MIGRATIONS.flatMap { it.value }.size}" }
 
-    runMigrations(MigrationType.PRE_DB_STARTUP, 0, applicationDirs)
+    val preRan = runMigrations(MigrationType.PRE_DB_STARTUP, 0, applicationDirs)
 
-    dbStartup()
+    val dbMutated = dbStartup()
 
-    runMigrations(MigrationType.POST_DB_STARTUP, PRE_DB_STARTUP_MIGRATIONS.size, applicationDirs)
+    val postRan = runMigrations(MigrationType.POST_DB_STARTUP, PRE_DB_STARTUP_MIGRATIONS.size, applicationDirs)
 
     logger.info { "Migrations finished successfully" }
+    return preRan || dbMutated || postRan
 }

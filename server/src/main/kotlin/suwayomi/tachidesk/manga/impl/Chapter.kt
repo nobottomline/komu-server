@@ -240,7 +240,7 @@ object Chapter {
             suspendTransaction {
                 // we got some clean up due
                 if (chaptersIdsToDelete.isNotEmpty()) {
-                    DownloadManager.dequeue(chaptersIdsToDelete)
+                    DownloadManager.dequeue(DownloadManager.EnqueueInput(chapterIds = chaptersIdsToDelete))
                     PageTable.deleteWhere { chapter inList chaptersIdsToDelete }
                     ChapterTable.deleteWhere { id inList chaptersIdsToDelete }
                 }

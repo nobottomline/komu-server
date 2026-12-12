@@ -64,4 +64,33 @@ class LibraryCommitGateTest {
         LibraryCommitGate.afterCommit("test") { ran = true }
         assertTrue(ran)
     }
+
+    @Test
+    fun `skips checkpoint on steady-state non-migrating launch with no mutations`() {
+        LibraryCommitGate.host = host
+        LibraryCommitGate.publishPrepared(didMutate = false, isMigrating = false) { events += "checkpoint" }
+        assertEquals(listOf("prepared"), events)
+    }
+
+    @Test
+    fun `runs checkpoint when didMutate is true even if not migrating`() {
+        LibraryCommitGate.host = host
+        LibraryCommitGate.publishPrepared(didMutate = true, isMigrating = false) { events += "checkpoint" }
+        assertEquals(listOf("checkpoint", "prepared"), events)
+    }
+
+    @Test
+    fun `runs checkpoint when isMigrating is true even if didMutate is false`() {
+        LibraryCommitGate.host = host
+        LibraryCommitGate.publishPrepared(didMutate = false, isMigrating = true) { events += "checkpoint" }
+        assertEquals(listOf("checkpoint", "prepared"), events)
+    }
+
+    @Test
+    fun `isMigratingLaunch parses komu library migrating system property`() {
+        assertFalse(LibraryCommitGate.isMigratingLaunch(null))
+        assertFalse(LibraryCommitGate.isMigratingLaunch("false"))
+        assertTrue(LibraryCommitGate.isMigratingLaunch("true"))
+        assertTrue(LibraryCommitGate.isMigratingLaunch("TRUE"))
+    }
 }

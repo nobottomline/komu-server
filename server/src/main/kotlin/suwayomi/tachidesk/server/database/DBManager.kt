@@ -153,14 +153,21 @@ object DBManager {
 
 private val logger = KotlinLogging.logger {}
 
-fun databaseUp(givenDb: Database? = null) {
+/**
+ * Initializes the database and runs pending Exposed migrations.
+ *
+ * Returns `true` if any database migration ran, if the migration ledger did not
+ * exist yet, or if mutation status could not be verified (fail-safe so
+ * [app.komu.library.LibraryCommitGate] runs `CHECKPOINT SYNC`).
+ */
+fun databaseUp(givenDb: Database? = null): Boolean {
     val db =
         givenDb
             ?: try {
                 DBManager.setupDatabase()
             } catch (e: Exception) {
                 logger.error(e) { "Failed to setup Database" }
-                return
+                return true
             }
 
     logger.info {
@@ -191,13 +198,31 @@ fun databaseUp(givenDb: Database? = null) {
                 SchemaUtils.createSchema(schema)
             }
         }
+        val beforeVersions = readAppliedMigrationVersions(db)
         val migrations = loadMigrationsFrom("suwayomi.tachidesk.server.database.migration", ServerConfig::class.java)
-        runMigrations(migrations)
+        runMigrations(migrations, db)
+        val afterVersions = readAppliedMigrationVersions(db)
+        return beforeVersions == null || afterVersions == null || beforeVersions != afterVersions
     } catch (e: Exception) {
         logger.error(e) { "Error up-to-database migration" }
         shutdownApp(ExitCode.DbMigrationFailure)
+        return true
     }
 }
+
+private fun readAppliedMigrationVersions(database: Database): Set<Int>? =
+    runCatching {
+        transaction(database) {
+            maxAttempts = 1
+            exec("SELECT VERSION FROM MIGRATIONS") { rows ->
+                buildSet {
+                    while (rows.next()) {
+                        add(rows.getInt(1))
+                    }
+                }
+            }
+        }
+    }.getOrNull()
 
 /** Local file connections have no network keepalive or server-enforced lifetime. */
 internal fun HikariConfig.configureEmbeddedH2Maintenance(
