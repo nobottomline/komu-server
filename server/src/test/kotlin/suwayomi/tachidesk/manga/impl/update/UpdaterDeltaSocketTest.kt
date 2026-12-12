@@ -697,4 +697,53 @@ class UpdaterDeltaSocketTest : ApplicationTest() {
                 .any { it.runId == firstRunId && it.runState == UpdateRunState.COMPLETED }
         assertTrue(firstCompleted, "first run's COMPLETED must reach connected clients even when immediately replaced")
     }
+
+    @Test
+    fun `unknown commands use bounded client queue and messages for removed sessions are ignored`() {
+        val unblockSlow = CountDownLatch(1)
+        val slowPaused = CountDownLatch(1)
+        val slowSent = CopyOnWriteArrayList<Any?>()
+        val slowCtx = mockk<WsContext>(relaxed = true)
+        every { slowCtx.sessionId() } returns "slow-unknown"
+        every { slowCtx.queryParam("mode") } returns "delta"
+        every { slowCtx.send(any<Any>()) } answers {
+            slowSent.add(firstArg())
+            slowPaused.countDown()
+            unblockSlow.await(10, TimeUnit.SECONDS)
+        }
+        connected += slowCtx
+
+        UpdaterSocket.addClient(slowCtx)
+        assertTrue(slowPaused.await(10, TimeUnit.SECONDS))
+
+        fun unknownMessage(id: String): WsMessageContext {
+            val msg = mockk<WsMessageContext>(relaxed = true)
+            every { msg.sessionId() } returns id
+            every { msg.message() } returns "UNKNOWN_CMD"
+            return msg
+        }
+
+        // Flooding 65 unknown commands overflows the bounded queue and evicts the lagging session.
+        repeat(UpdaterSocket.CLIENT_QUEUE_CAPACITY + 1) {
+            UpdaterSocket.handleRequest(unknownMessage("slow-unknown"))
+        }
+        waitFor { !UpdaterSocket.hasActiveSession("slow-unknown") }
+        unblockSlow.countDown()
+
+        // Messages arriving for an already-removed session must be ignored (no direct ctx.send bypass).
+        val detachedSent = CopyOnWriteArrayList<Any?>()
+        val detachedStatus = mockk<WsMessageContext>(relaxed = true)
+        every { detachedStatus.sessionId() } returns "removed-session"
+        every { detachedStatus.message() } returns "STATUS"
+        every { detachedStatus.send(any<Any>()) } answers { detachedSent.add(firstArg()) }
+        UpdaterSocket.handleRequest(detachedStatus)
+
+        val detachedUnknown = mockk<WsMessageContext>(relaxed = true)
+        every { detachedUnknown.sessionId() } returns "removed-session"
+        every { detachedUnknown.message() } returns "NOPE"
+        every { detachedUnknown.send(any<Any>()) } answers { detachedSent.add(firstArg()) }
+        UpdaterSocket.handleRequest(detachedUnknown)
+
+        assertTrue(detachedSent.isEmpty(), "removed sessions must not receive direct fallback replies")
+    }
 }

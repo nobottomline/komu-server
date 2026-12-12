@@ -8,6 +8,7 @@ import okhttp3.OkHttpClient
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import suwayomi.tachidesk.graphql.queries.TrackQuery
 import suwayomi.tachidesk.manga.impl.track.Track
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -119,5 +120,10 @@ class MyAnimeListApiSearchTest {
 
         val optedIn = json.decodeFromString<Track.SearchInput>("""{"trackerId":1,"title":"berserk","allowNsfw":true}""")
         assertTrue(optedIn.allowNsfw)
+
+        val gqlDefault = TrackQuery.SearchTrackerInput(trackerId = 1, query = "berserk")
+        assertNull(gqlDefault.allowNsfw)
+        val gqlOptIn = TrackQuery.SearchTrackerInput(trackerId = 1, query = "berserk", allowNsfw = true)
+        assertEquals(true, gqlOptIn.allowNsfw)
     }
 }

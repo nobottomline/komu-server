@@ -399,18 +399,6 @@ class Updater internal constructor(
 
     private fun isRunning(): Boolean = synchronized(runLock) { isRunningLocked() }
 
-    /** Moves run [id] to [to] when it is the current run in one of [from]. */
-    private fun transitionRun(
-        id: String?,
-        to: UpdateRunState,
-        vararg from: UpdateRunState,
-    ): Boolean =
-        synchronized(runLock) {
-            if (id == null || runId != id || runState !in from) return@synchronized false
-            runState = to
-            true
-        }
-
     private fun currentRunId(): String? = synchronized(runLock) { runId }
 
     private fun isQueued(id: String): Boolean = synchronized(runLock) { runId == id && runState == UpdateRunState.QUEUED }
@@ -723,9 +711,15 @@ class Updater internal constructor(
         // Komu: forced only while the job's run is still the one running.
         publish(isRunning = true) { ownsLocked(job, generation) }
 
-        // Fails when a stop or a newer run came first: nothing is revived.
-        if (job.runId == null || transitionRun(job.runId, UpdateRunState.COMPLETED, UpdateRunState.RUNNING)) {
+        if (job.runId == null) {
             updateStatus()
+            return
+        }
+        // Transition to COMPLETED and publish to all subscribers atomically under runLock.
+        publish(isRunning = false) {
+            val current = runId == job.runId && runState == UpdateRunState.RUNNING
+            if (current) runState = UpdateRunState.COMPLETED
+            current
         }
     }
 
@@ -861,37 +855,41 @@ class Updater internal constructor(
             // The decision and the queueing happen under the run lock: a stop
             // or a newer run either comes before (nothing is queued) or after
             // (it clears what was queued).
-            val queued =
-                synchronized(runLock) {
-                    if (!(runId == id && runState == UpdateRunState.QUEUED)) return
-                    this@Updater.updateStatusCategories = updateStatusCategories
-                    this@Updater.updateStatusSkippedMangas = skippedMangas
-                    snapshotEpoch++
-                    if (mangasToUpdate.isEmpty()) {
+            if (mangasToUpdate.isEmpty()) {
+                // In case no manga gets updated and no update job was running before,
+                // transition to COMPLETED and publish atomically under runLock so no
+                // replacement run can observe COMPLETED before subscribers receive it.
+                publish(isRunning = false) {
+                    val current = runId == id && runState == UpdateRunState.QUEUED
+                    if (current) {
+                        this@Updater.updateStatusCategories = updateStatusCategories
+                        this@Updater.updateStatusSkippedMangas = skippedMangas
+                        snapshotEpoch++
                         runState = UpdateRunState.COMPLETED
-                        return@synchronized false
                     }
-                    runState = UpdateRunState.RUNNING
-                    val ordered = mangasToUpdate.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER, MangaDataClass::title))
-                    // create all jobs before queueing them so that the client can calculate the progress right from the start
-                    ordered.forEach { tracker[it.id] = UpdateJob(it, runId = id) }
-                    ordered.forEach { addMangaToQueueLocked(it, id) }
-                    // Recorded with the queue: a stop clears both or neither.
-                    recordDeltas(
-                        mangaUpdates = ordered.map { UpdateJob(it, runId = id) },
-                        categoryUpdates =
-                            updateStatusCategories[CategoryUpdateStatus.UPDATING]
-                                ?.map { CategoryUpdateJob(it, CategoryUpdateStatus.UPDATING) }
-                                .orEmpty(),
-                    )
-                    true
+                    current
                 }
-
-            if (!queued) {
-                // In case no manga gets updated and no update job was running before, the client would never receive an info
-                // about its update request
-                publish(isRunning = null) { runId == id }
                 return
+            }
+
+            synchronized(runLock) {
+                if (!(runId == id && runState == UpdateRunState.QUEUED)) return
+                this@Updater.updateStatusCategories = updateStatusCategories
+                this@Updater.updateStatusSkippedMangas = skippedMangas
+                snapshotEpoch++
+                runState = UpdateRunState.RUNNING
+                val ordered = mangasToUpdate.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER, MangaDataClass::title))
+                // create all jobs before queueing them so that the client can calculate the progress right from the start
+                ordered.forEach { tracker[it.id] = UpdateJob(it, runId = id) }
+                ordered.forEach { addMangaToQueueLocked(it, id) }
+                // Recorded with the queue: a stop clears both or neither.
+                recordDeltas(
+                    mangaUpdates = ordered.map { UpdateJob(it, runId = id) },
+                    categoryUpdates =
+                        updateStatusCategories[CategoryUpdateStatus.UPDATING]
+                            ?.map { CategoryUpdateJob(it, CategoryUpdateStatus.UPDATING) }
+                            .orEmpty(),
+                )
             }
 
             updateStatus()
@@ -1121,11 +1119,23 @@ class Updater internal constructor(
      */
     internal class DynamicPermitGate(
         initialLimit: Int,
+        private val beforeNotifyWaiter: (() -> Unit)? = null,
     ) {
+        private enum class WaiterState {
+            WAITING,
+            GRANTED,
+            CANCELLED,
+        }
+
+        private class Waiter {
+            var state: WaiterState = WaiterState.WAITING
+            val signal = CompletableDeferred<Unit>()
+        }
+
         private val lock = Any()
         private var limit: Int = initialLimit
         private var inUse: Int = 0
-        private val waiters = ArrayDeque<CompletableDeferred<Unit>>()
+        private val waiters = ArrayDeque<Waiter>()
 
         val currentLimit: Int
             get() = synchronized(lock) { limit }
@@ -1134,21 +1144,21 @@ class Updater internal constructor(
             get() = synchronized(lock) { (limit - inUse).coerceAtLeast(0) }
 
         fun setLimit(newLimit: Int) {
-            val toWake = mutableListOf<CompletableDeferred<Unit>>()
+            val toWake = mutableListOf<Waiter>()
             synchronized(lock) {
                 limit = newLimit
                 while (inUse < limit && waiters.isNotEmpty()) {
                     val next = waiters.removeFirst()
-                    if (!next.isCancelled) {
+                    if (next.state == WaiterState.WAITING) {
+                        next.state = WaiterState.GRANTED
                         inUse++
                         toWake.add(next)
                     }
                 }
             }
             toWake.forEach { waiter ->
-                if (!waiter.complete(Unit)) {
-                    release()
-                }
+                beforeNotifyWaiter?.invoke()
+                waiter.signal.complete(Unit)
             }
         }
 
@@ -1168,20 +1178,31 @@ class Updater internal constructor(
                         inUse++
                         return
                     }
-                    CompletableDeferred<Unit>().also { waiters.addLast(it) }
+                    Waiter().also { waiters.addLast(it) }
                 }
             try {
-                waiter.await()
+                waiter.signal.await()
             } catch (e: CancellationException) {
-                val grantedBeforeCancel =
+                val mustRelease =
                     synchronized(lock) {
-                        if (waiters.remove(waiter)) {
-                            false
-                        } else {
-                            waiter.isCompleted && !waiter.isCancelled
+                        when (waiter.state) {
+                            WaiterState.WAITING -> {
+                                waiter.state = WaiterState.CANCELLED
+                                waiters.remove(waiter)
+                                false
+                            }
+
+                            WaiterState.GRANTED -> {
+                                waiter.state = WaiterState.CANCELLED
+                                true
+                            }
+
+                            WaiterState.CANCELLED -> {
+                                false
+                            }
                         }
                     }
-                if (grantedBeforeCancel) {
+                if (mustRelease) {
                     release()
                 }
                 throw e
@@ -1189,21 +1210,22 @@ class Updater internal constructor(
         }
 
         private fun release() {
-            var nextToWake: CompletableDeferred<Unit>? = null
+            var nextToWake: Waiter? = null
             synchronized(lock) {
                 inUse--
                 while (inUse < limit && waiters.isNotEmpty()) {
                     val candidate = waiters.removeFirst()
-                    if (!candidate.isCancelled) {
+                    if (candidate.state == WaiterState.WAITING) {
+                        candidate.state = WaiterState.GRANTED
                         inUse++
                         nextToWake = candidate
                         break
                     }
                 }
             }
-            val wake = nextToWake
-            if (wake != null && !wake.complete(Unit)) {
-                release()
+            nextToWake?.let { wake ->
+                beforeNotifyWaiter?.invoke()
+                wake.signal.complete(Unit)
             }
         }
     }

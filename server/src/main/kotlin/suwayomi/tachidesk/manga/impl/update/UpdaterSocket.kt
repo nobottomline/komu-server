@@ -31,6 +31,14 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
     private const val SLOW_CONSUMER_CLOSE_CODE = 1008
     private const val SLOW_CONSUMER_CLOSE_REASON = "Slow update status consumer"
     internal const val CLIENT_QUEUE_CAPACITY = 64
+    private val INVALID_COMMAND_MESSAGE =
+        """
+            |Invalid command.
+            |Supported commands are:
+            |    - STATUS
+            |       sends the current update status
+            |
+        """.trimMargin()
 
     private enum class ClientMode {
         LEGACY,
@@ -69,6 +77,16 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
 
             override val sequence: Long
                 get() = emission.status.sequence
+        }
+
+        data class TextReply(
+            val text: String,
+        ) : ClientEvent {
+            override val isProtected: Boolean
+                get() = true
+
+            override val sequence: Long
+                get() = Long.MIN_VALUE
         }
     }
 
@@ -217,6 +235,10 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
                                     if (event.emission.status.sequence > lastSentSequence) {
                                         lastSentSequence = event.emission.status.sequence
                                     }
+                                }
+
+                                is ClientEvent.TextReply -> {
+                                    sendFrame(ctx, event.text)
                                 }
                             }
                         }
@@ -453,37 +475,20 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
     }
 
     override fun handleRequest(ctx: WsMessageContext) {
+        val sessionId = ctx.sessionId()
         when (ctx.message()) {
             "STATUS" -> {
-                val sessionId = ctx.sessionId()
-                var handled = false
                 updater.captureStatusForListener { snapshot ->
                     val session = sessions[sessionId]
                     if (session != null) {
                         enqueueOrEvict(session, ClientEvent.StatusSnapshot(snapshot))
-                        handled = true
-                    }
-                }
-                if (!handled) {
-                    val snapshot = updater.currentStatusEmission()
-                    if (ClientMode.from(ctx) == ClientMode.DELTA) {
-                        ctx.send(DeltaFrameEncoder().encodeSnapshot(snapshot))
-                    } else {
-                        notifyClient(ctx, snapshot.status)
                     }
                 }
             }
 
             else -> {
-                ctx.send(
-                    """
-                        |Invalid command.
-                        |Supported commands are:
-                        |    - STATUS
-                        |       sends the current update status
-                        |
-                    """.trimMargin(),
-                )
+                val session = sessions[sessionId] ?: return
+                enqueueOrEvict(session, ClientEvent.TextReply(INVALID_COMMAND_MESSAGE))
             }
         }
     }

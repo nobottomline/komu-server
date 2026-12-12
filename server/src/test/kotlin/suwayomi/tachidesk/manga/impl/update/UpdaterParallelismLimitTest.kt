@@ -4,7 +4,9 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.jetbrains.exposed.v1.core.eq
@@ -23,6 +25,9 @@ import suwayomi.tachidesk.server.serverConfig
 import suwayomi.tachidesk.test.ApplicationTest
 import suwayomi.tachidesk.test.clearTables
 import suwayomi.tachidesk.test.createLibraryManga
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -239,4 +244,72 @@ class UpdaterParallelismLimitTest : ApplicationTest() {
         release.complete(Unit)
         waitFor { updater.statusDeprecated.value.runId == runId && updater.statusDeprecated.value.runState == UpdateRunState.COMPLETED }
     }
+
+    @Test
+    fun `DynamicPermitGate cancellation between grant and notify never leaks permits`() =
+        runBlocking {
+            val cancelHookArmed = AtomicBoolean(false)
+            val waiterToCancel = java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.Job?>()
+            val waiterCancelDone = CountDownLatch(1)
+
+            val gate =
+                Updater.DynamicPermitGate(
+                    initialLimit = 1,
+                    beforeNotifyWaiter = {
+                        if (cancelHookArmed.compareAndSet(true, false)) {
+                            waiterToCancel.get()?.cancel()
+                            waiterCancelDone.await(5, TimeUnit.SECONDS)
+                        }
+                    },
+                )
+
+            val aEntered = CompletableDeferred<Unit>()
+            val aRelease = CompletableDeferred<Unit>()
+            val bWaiting = CompletableDeferred<Unit>()
+
+            val jobA =
+                launch(Dispatchers.IO) {
+                    gate.withPermit {
+                        aEntered.complete(Unit)
+                        aRelease.await()
+                    }
+                }
+            withTimeout(5_000) { aEntered.await() }
+
+            val jobB =
+                launch(Dispatchers.IO) {
+                    bWaiting.complete(Unit)
+                    try {
+                        gate.withPermit {
+                            // Never runs if cancelled before notify.
+                        }
+                    } finally {
+                        waiterCancelDone.countDown()
+                    }
+                }
+            waiterToCancel.set(jobB)
+            withTimeout(5_000) { bWaiting.await() }
+            waitFor { gate.availablePermits == 0 }
+            // Give B a moment to park inside acquire() before arming the hook.
+            Thread.sleep(50)
+            cancelHookArmed.set(true)
+
+            aRelease.complete(Unit)
+            withTimeout(5_000) {
+                jobA.join()
+                jobB.join()
+            }
+
+            assertEquals(1, gate.availablePermits, "cancelled waiter must return its granted permit")
+
+            // A third caller C must acquire the permit immediately.
+            val cAcquired = CompletableDeferred<Unit>()
+            withTimeout(5_000) {
+                gate.withPermit {
+                    cAcquired.complete(Unit)
+                }
+            }
+            assertTrue(cAcquired.isCompleted)
+            assertEquals(1, gate.availablePermits)
+        }
 }

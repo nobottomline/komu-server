@@ -494,6 +494,7 @@ class TrackQuery {
     data class SearchTrackerInput(
         val trackerId: Int,
         val query: String,
+        val allowNsfw: Boolean? = null,
     )
 
     data class SearchTrackerPayload(
@@ -511,7 +512,7 @@ class TrackQuery {
                 "Tracker needs to be logged-in to search"
             }
             SearchTrackerPayload(
-                tracker.search(input.query).insertAll().map {
+                tracker.search(input.query, allowNsfw = input.allowNsfw == true).insertAll().map {
                     TrackSearchType(it)
                 },
             )

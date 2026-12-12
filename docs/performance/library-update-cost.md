@@ -234,7 +234,8 @@ parallelism independently:
 
 - **MyAnimeList search NSFW policy.** `MyAnimeListApi.search(query, allowNsfw = false)`
   omits `nsfw=true` by default; `Track.SearchInput` accepts optional
-  `allowNsfw: Boolean = false` and `Tracker.search(query, allowNsfw)` passes it
+  `allowNsfw: Boolean = false`, GraphQL `SearchTrackerInput` accepts optional
+  `allowNsfw: Boolean? = null`, and `Tracker.search(query, allowNsfw)` passes it
   through while keeping single-argument `search(query)` callers unchanged.
 - **Lazy BouncyCastle registration.** `ServerSetup` no longer registers
   `BouncyCastleProvider` eagerly at boot. `ExtensionCryptoProvider.ensureInstalled()`
