@@ -1,15 +1,18 @@
 package suwayomi.tachidesk.manga.impl.extension
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import suwayomi.tachidesk.manga.impl.util.ExtensionCryptoProvider
 import suwayomi.tachidesk.manga.model.dataclass.ContentWarning
 import suwayomi.tachidesk.manga.model.dataclass.ExtensionInfo
 import suwayomi.tachidesk.manga.model.dataclass.ExtensionSource
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.Security
 import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 import javax.tools.ToolProvider
@@ -37,6 +40,24 @@ class ExtensionJarShadowValidatorTest {
         }
         Files.delete(jar)
         assertTrue(Files.notExists(jar))
+    }
+
+    @Test
+    fun `shadow loader installs BouncyCastle before executing candidate static initializer`() {
+        ExtensionCryptoProvider.resetForTesting()
+        assertNull(Security.getProvider("BC"))
+        val jar = compileFixture(listOf(SOURCE_ID), requireBouncyCastleInStaticInit = true)
+
+        val result =
+            ExtensionJarShadowValidator.validate(
+                jar,
+                artifactMetadata(),
+                extensionInfo(listOf(source(SOURCE_ID))),
+                emptyMap(),
+            )
+
+        assertEquals(listOf(ExtensionJarShadowValidator.SourceMetadata(SOURCE_ID, SOURCE_NAME, "all")), result.sources)
+        assertTrue(ExtensionCryptoProvider.isInstalled())
     }
 
     @Test
@@ -172,13 +193,14 @@ class ExtensionJarShadowValidatorTest {
         sourceIDs: List<Long>,
         catalogue: Boolean = true,
         className: String = "$PACKAGE_NAME.ShadowFixtureFactory",
+        requireBouncyCastleInStaticInit: Boolean = false,
     ): Path {
         val sourceRoot = temporaryDirectory.resolve("java-${sourceIDs.size}-${System.nanoTime()}")
         val sourcePath = sourceRoot.resolve("${className.replace('.', '/')}.java")
         val classes = sourceRoot.resolve("classes")
         Files.createDirectories(sourcePath.parent)
         Files.createDirectories(classes)
-        Files.writeString(sourcePath, javaFixture(sourceIDs, catalogue, className))
+        Files.writeString(sourcePath, javaFixture(sourceIDs, catalogue, className, requireBouncyCastleInStaticInit))
 
         val compiler = requireNotNull(ToolProvider.getSystemJavaCompiler()) { "Tests require a JDK compiler" }
         val exitCode =
@@ -214,9 +236,24 @@ class ExtensionJarShadowValidatorTest {
         sourceIDs: List<Long>,
         catalogue: Boolean,
         className: String,
+        requireBouncyCastleInStaticInit: Boolean = false,
     ): String {
         val ids = sourceIDs.joinToString(", ") { "${it}L" }
         val interfaces = if (catalogue) "CatalogueSource.class" else "Source.class"
+        val staticBlock =
+            if (requireBouncyCastleInStaticInit) {
+                """
+                static {
+                    try {
+                        javax.crypto.Cipher.getInstance("AES/CBC/PKCS7Padding", "BC");
+                    } catch (Exception e) {
+                        throw new ExceptionInInitializerError(e);
+                    }
+                }
+                """.trimIndent()
+            } else {
+                ""
+            }
         return """
             package ${className.substringBeforeLast('.')};
 
@@ -228,6 +265,7 @@ class ExtensionJarShadowValidatorTest {
             import java.util.List;
 
             public final class ${className.substringAfterLast('.')} implements SourceFactory {
+                $staticBlock
                 @Override public List<Source> createSources() {
                     long[] ids = new long[] { $ids };
                     List<Source> result = new ArrayList<>();

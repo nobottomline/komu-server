@@ -68,6 +68,17 @@ class UpdaterParallelismLimitTest : ApplicationTest() {
     }
 
     @Test
+    fun `initial semaphore permits match configured update limit synchronously at construction`() {
+        val updater = Updater(MutableStateFlow(6), MutableStateFlow(2))
+        assertEquals(2, updater.currentMaxSourcesInParallel)
+        assertEquals(2, updater.availableUpdatePermits)
+
+        val inherited = Updater(MutableStateFlow(4), MutableStateFlow(0))
+        assertEquals(4, inherited.currentMaxSourcesInParallel)
+        assertEquals(4, inherited.availableUpdatePermits)
+    }
+
+    @Test
     fun `default zero inherits maxSourcesInParallel and positive override caps only updater`() {
         assertEquals(0, serverConfig.maxUpdateSourcesInParallel.value)
 

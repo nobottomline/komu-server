@@ -9,8 +9,17 @@ import io.javalin.websocket.WsMessageContext
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.eclipse.jetty.websocket.api.Callback
+import org.eclipse.jetty.websocket.api.Session
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.jetbrains.exposed.v1.jdbc.update
@@ -28,8 +37,13 @@ import suwayomi.tachidesk.test.clearTables
 import suwayomi.tachidesk.test.createLibraryManga
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -366,4 +380,195 @@ class UpdaterDeltaSocketTest : ApplicationTest() {
         assertTrue(json.contains("\"runState\":\"CANCELLED\""))
         assertTrue(json.contains("\"sequence\":15"))
     }
+
+    @Test
+    fun `delayed sender with queued STATUS still delivers CANCELLING and CANCELLED for legacy and delta`() {
+        val updater = Injekt.get<IUpdater>() as Updater
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>().also { releases += it }
+        val sourceId = register(gatedSource(81_004L, entered, release))
+        val cats = category(sourceId, "Delayed Status A", "Delayed Status B")
+
+        val gateRelease = CountDownLatch(1)
+        val blockedCount = CountDownLatch(2)
+
+        fun delayedClient(
+            id: String,
+            mode: String?,
+        ): Pair<WsContext, MutableList<Any?>> {
+            val sent = CopyOnWriteArrayList<Any?>()
+            val ctx = mockk<WsContext>(relaxed = true)
+            every { ctx.sessionId() } returns id
+            every { ctx.queryParam("mode") } returns mode
+            every { ctx.send(any<Any>()) } answers {
+                val frame = firstArg<Any>()
+                sent.add(frame)
+                val isRunRunning =
+                    (frame as? UpdateStatus)?.runState == UpdateRunState.RUNNING ||
+                        (frame as? UpdateStatusDeltaFrame)?.runState == UpdateRunState.RUNNING
+                if (isRunRunning && sent.count {
+                        (it as? UpdateStatus)?.runState == UpdateRunState.RUNNING ||
+                            (it as? UpdateStatusDeltaFrame)?.runState == UpdateRunState.RUNNING
+                    } == 1
+                ) {
+                    blockedCount.countDown()
+                    gateRelease.await(10, TimeUnit.SECONDS)
+                }
+            }
+            connected += ctx
+            return ctx to sent
+        }
+
+        val (legacyCtx, legacyFrames) = delayedClient("delayed-legacy", mode = null)
+        val (deltaCtx, deltaFrames) = delayedClient("delayed-delta", mode = "delta")
+        UpdaterSocket.addClient(legacyCtx)
+        UpdaterSocket.addClient(deltaCtx)
+        waitFor { legacyFrames.isNotEmpty() && deltaFrames.isNotEmpty() }
+
+        val runId = updater.startLibraryUpdate(cats, clear = true, forceAll = true)
+        runBlocking { withTimeout(10_000) { entered.await() } }
+        runBlocking { updater.updateStatus(immediate = true) }
+        assertTrue(blockedCount.await(10, TimeUnit.SECONDS), "both senders should pause after first RUNNING frame")
+
+        // Enqueue STATUS while senders are blocked, then stop the run and wait for CANCELLED.
+        UpdaterSocket.handleRequest(statusMessage("delayed-legacy", mode = null))
+        UpdaterSocket.handleRequest(statusMessage("delayed-delta", mode = "delta"))
+        updater.stopLibraryUpdate(runId)
+        waitFor { updater.statusDeprecated.value.runId == runId && updater.statusDeprecated.value.runState == UpdateRunState.CANCELLED }
+
+        gateRelease.countDown()
+
+        waitFor {
+            legacyFrames.filterIsInstance<UpdateStatus>().any { it.runId == runId && it.runState == UpdateRunState.CANCELLED } &&
+                deltaFrames.filterIsInstance<UpdateStatusDeltaFrame>().any { it.runId == runId && it.runState == UpdateRunState.CANCELLED }
+        }
+
+        val legacyRunStates = legacyFrames.filterIsInstance<UpdateStatus>().filter { it.runId == runId }.map { it.runState }
+        assertTrue(UpdateRunState.CANCELLING in legacyRunStates, "legacy client must not skip CANCELLING: $legacyRunStates")
+        assertTrue(
+            legacyRunStates.indexOf(UpdateRunState.CANCELLING) < legacyRunStates.indexOf(UpdateRunState.CANCELLED),
+            "legacy CANCELLING must precede CANCELLED: $legacyRunStates",
+        )
+
+        val deltaRunFrames = deltaFrames.filterIsInstance<UpdateStatusDeltaFrame>().filter { it.runId == runId }
+        val deltaRunStates = deltaRunFrames.map { it.runState }
+        assertTrue(UpdateRunState.CANCELLING in deltaRunStates, "delta client must not skip CANCELLING: $deltaRunStates")
+        assertTrue(
+            deltaRunStates.indexOf(UpdateRunState.CANCELLING) < deltaRunStates.indexOf(UpdateRunState.CANCELLED),
+            "delta CANCELLING must precede CANCELLED: $deltaRunStates",
+        )
+        val deltaSequences = deltaRunFrames.map { it.sequence }
+        assertEquals(deltaSequences.sorted(), deltaSequences, "delta sequences must remain non-decreasing: $deltaSequences")
+    }
+
+    @Test
+    fun `client event queue evicts only progress frames and preserves CANCELLING, CANCELLED, and STATUS`() =
+        runBlocking {
+            val queue = UpdaterSocket.ClientEventQueue(capacity = 8)
+
+            fun emission(
+                seq: Long,
+                state: UpdateRunState,
+            ) = UpdateStatusEmission(
+                status = UpdateStatus(running = !state.isTerminal, runId = "r1", runState = state, sequence = seq),
+                changedJobs = emptyList(),
+                snapshotEpoch = 1L,
+            )
+
+            queue.enqueue(UpdaterSocket.ClientEvent.Emission(emission(1, UpdateRunState.CANCELLING)))
+            queue.enqueue(UpdaterSocket.ClientEvent.StatusSnapshot(emission(1, UpdateRunState.CANCELLING)))
+            for (seq in 2L..30L) {
+                queue.enqueue(UpdaterSocket.ClientEvent.Emission(emission(seq, UpdateRunState.RUNNING)))
+            }
+            queue.enqueue(UpdaterSocket.ClientEvent.Emission(emission(31, UpdateRunState.CANCELLED)))
+
+            val drained = mutableListOf<UpdaterSocket.ClientEvent>()
+            repeat(8) {
+                drained += assertNotNull(queue.dequeue())
+            }
+            queue.close()
+
+            assertEquals(
+                UpdateRunState.CANCELLING,
+                (drained[0] as UpdaterSocket.ClientEvent.Emission).emission.status.runState,
+            )
+            assertIs<UpdaterSocket.ClientEvent.StatusSnapshot>(drained[1])
+            assertEquals(
+                UpdateRunState.CANCELLED,
+                (drained.last() as UpdaterSocket.ClientEvent.Emission).emission.status.runState,
+            )
+        }
+
+    @Test
+    fun `updater forwarder overflow preserves CANCELLING and CANCELLED transitions`() =
+        runBlocking {
+            val updater = Updater()
+            val forwardPaused = CompletableDeferred<Unit>()
+            val resumeForward = CompletableDeferred<Unit>()
+            updater.beforeStatusEmissionForward = { emission ->
+                if (emission.status.runState == UpdateRunState.CANCELLING) {
+                    forwardPaused.complete(Unit)
+                    resumeForward.await()
+                }
+            }
+
+            val received = CopyOnWriteArrayList<UpdateStatusEmission>()
+            val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val collectorJob = updater.statusEmissions.onEach { received.add(it) }.launchIn(collectorScope)
+            try {
+                waitFor { received.isNotEmpty() }
+                val entered = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>().also { releases += it }
+                val sourceId = register(gatedSource(81_005L, entered, release))
+                val cats = category(sourceId, "Forward Overflow")
+
+                val runId = updater.startLibraryUpdate(cats, clear = true, forceAll = true)
+                withTimeout(10_000) { entered.await() }
+                updater.stopLibraryUpdate(runId)
+
+                withTimeout(10_000) { forwardPaused.await() }
+                // Wait for CANCELLED to be queued behind paused CANCELLING, then flood >64 progress frames.
+                waitFor { updater.statusDeprecated.value.runState == UpdateRunState.CANCELLED }
+                repeat(Updater.STATUS_EMISSION_QUEUE_CAPACITY + 16) {
+                    updater.updateStatus(immediate = true)
+                }
+                resumeForward.complete(Unit)
+
+                waitFor { received.any { it.status.runId == runId && it.status.runState == UpdateRunState.CANCELLED } }
+                val states = received.filter { it.status.runId == runId }.map { it.status.runState }
+                assertTrue(UpdateRunState.CANCELLING in states)
+                assertTrue(UpdateRunState.CANCELLED in states)
+                assertTrue(states.indexOf(UpdateRunState.CANCELLING) < states.indexOf(UpdateRunState.CANCELLED))
+            } finally {
+                resumeForward.complete(Unit)
+                collectorJob.cancel()
+                collectorScope.cancel()
+            }
+        }
+
+    @Test
+    fun `sendTextAwaitingAck suspends until Jetty write callback completes or fails`() =
+        runBlocking {
+            val capturedCallback = AtomicReference<Callback>()
+            val session = mockk<Session>()
+            every { session.isOpen } returns true
+            every { session.sendText(any(), any()) } answers {
+                capturedCallback.set(secondArg())
+            }
+
+            val writeJob = async { UpdaterSocket.sendTextAwaitingAck(session, """{"ok":true}""") }
+            waitFor { capturedCallback.get() != null }
+            assertFalse(writeJob.isCompleted, "sender must wait for Jetty write callback before advancing")
+            capturedCallback.get().succeed()
+            withTimeout(5_000) { writeJob.await() }
+
+            val failCallback = AtomicReference<Callback>()
+            every { session.sendText(any(), any()) } answers {
+                failCallback.set(secondArg())
+            }
+            val failedWrite = async { UpdaterSocket.sendTextAwaitingAck(session, """{"ok":false}""") }
+            waitFor { failCallback.get() != null }
+            failCallback.get().fail(IOException("broken pipe"))
+            assertFailsWith<IOException> { withTimeout(5_000) { failedWrite.await() } }
+        }
 }

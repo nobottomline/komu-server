@@ -142,4 +142,12 @@ data class UpdateStatusEmission(
     val status: UpdateStatus,
     val changedJobs: List<UpdateJob>,
     val snapshotEpoch: Long,
+    /**
+     * Komu: `true` for the emission that transitions a run into `CANCELLING`
+     * or a terminal state (`CANCELLED`, `COMPLETED`, `FAILED`). Protected
+     * transitions are never evicted by progress-frame overflow in either the
+     * updater forwarder or a client's WebSocket queue.
+     */
+    val isProtectedTransition: Boolean =
+        status.runState == UpdateRunState.CANCELLING || status.runState?.isTerminal == true,
 )

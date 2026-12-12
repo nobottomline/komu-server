@@ -1,26 +1,36 @@
 package suwayomi.tachidesk.manga.impl.update
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.javalin.json.JavalinJackson3
+import io.javalin.json.JsonMapper
 import io.javalin.websocket.WsContext
 import io.javalin.websocket.WsMessageContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import org.eclipse.jetty.websocket.api.Callback
+import org.eclipse.jetty.websocket.api.Session
 import suwayomi.tachidesk.manga.model.dataclass.MangaDataClass
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 object UpdaterSocket : Websocket<UpdateStatus>() {
     private const val MODE_QUERY_PARAM = "mode"
     private const val DELTA_MODE_VALUE = "delta"
-    private const val CLIENT_QUEUE_CAPACITY = 64
+    internal const val CLIENT_QUEUE_CAPACITY = 64
 
     private enum class ClientMode {
         LEGACY,
@@ -37,26 +47,125 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
         }
     }
 
-    private sealed interface ClientEvent {
+    internal sealed interface ClientEvent {
+        val isProtected: Boolean
+
         data class Emission(
             val emission: UpdateStatusEmission,
-        ) : ClientEvent
+        ) : ClientEvent {
+            override val isProtected: Boolean
+                get() = emission.isProtectedTransition
+        }
 
-        data object StatusRequest : ClientEvent
+        data class StatusSnapshot(
+            val emission: UpdateStatusEmission,
+        ) : ClientEvent {
+            override val isProtected: Boolean
+                get() = true
+        }
     }
+
+    /**
+     * Komu: per-client FIFO queue that may evict only ordinary progress frames
+     * on overflow; cancellation/terminal transitions (`CANCELLING`, `CANCELLED`,
+     * `COMPLETED`, `FAILED`) and captured `STATUS` responses keep their exact
+     * order and apply backpressure outside `Updater.runLock`.
+     */
+    internal class ClientEventQueue(
+        private val capacity: Int = CLIENT_QUEUE_CAPACITY,
+    ) {
+        private val lock = Any()
+        private val items = ArrayDeque<ClientEvent>()
+        private val wake = Channel<Unit>(Channel.CONFLATED)
+        private var closed = false
+        private var protectedSlotWaiter: CompletableDeferred<Unit>? = null
+
+        fun enqueue(event: ClientEvent) {
+            val added =
+                synchronized(lock) {
+                    if (closed) return@synchronized false
+                    if (items.size >= capacity) {
+                        val evictIdx = items.indexOfFirst { !it.isProtected }
+                        if (evictIdx >= 0) {
+                            items.removeAt(evictIdx)
+                        } else if (!event.isProtected) {
+                            return@synchronized false
+                        }
+                    }
+                    items.addLast(event)
+                    true
+                }
+            if (added) {
+                wake.trySend(Unit)
+            }
+        }
+
+        suspend fun awaitProtectedCapacityIfNeeded() {
+            while (true) {
+                val waiter =
+                    synchronized(lock) {
+                        if (closed || items.count { it.isProtected } < capacity) {
+                            null
+                        } else {
+                            protectedSlotWaiter ?: CompletableDeferred<Unit>().also { protectedSlotWaiter = it }
+                        }
+                    } ?: return
+                waiter.await()
+            }
+        }
+
+        suspend fun dequeue(): ClientEvent? {
+            while (true) {
+                val next =
+                    synchronized(lock) {
+                        if (items.isNotEmpty()) {
+                            items.removeFirst().also {
+                                if (items.count { e -> e.isProtected } < capacity) {
+                                    protectedSlotWaiter?.complete(Unit)
+                                    protectedSlotWaiter = null
+                                }
+                            }
+                        } else if (closed) {
+                            return null
+                        } else {
+                            null
+                        }
+                    }
+                if (next != null) return next
+                if (wake.receiveCatching().isClosed) {
+                    return synchronized(lock) { items.removeFirstOrNull() }
+                }
+            }
+        }
+
+        fun close() {
+            synchronized(lock) {
+                closed = true
+                items.clear()
+                protectedSlotWaiter?.complete(Unit)
+                protectedSlotWaiter = null
+            }
+            wake.close()
+        }
+    }
+
+    private data class PendingStatusSnapshot(
+        val sessionId: String,
+        val session: ClientSession,
+        val snapshot: UpdateStatusEmission,
+    )
 
     private class ClientSession(
         val ctx: WsContext,
         val mode: ClientMode,
     ) {
-        val events = Channel<ClientEvent>(capacity = CLIENT_QUEUE_CAPACITY, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val queue = ClientEventQueue(CLIENT_QUEUE_CAPACITY)
         private val encoder = if (mode == ClientMode.DELTA) DeltaFrameEncoder() else null
         private var senderJob: Job? = null
 
         fun start(
             scope: CoroutineScope,
             opening: UpdateStatusEmission,
-            readCurrentEmission: () -> UpdateStatusEmission,
         ) {
             senderJob =
                 scope.launch {
@@ -65,7 +174,8 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
                         sendSnapshot(opening)
                         lastSentSequence = opening.status.sequence
 
-                        for (event in events) {
+                        while (true) {
+                            val event = queue.dequeue() ?: break
                             when (event) {
                                 is ClientEvent.Emission -> {
                                     val seq = event.emission.status.sequence
@@ -74,11 +184,10 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
                                     lastSentSequence = seq
                                 }
 
-                                ClientEvent.StatusRequest -> {
-                                    val current = readCurrentEmission()
-                                    sendSnapshot(current)
-                                    if (current.status.sequence > lastSentSequence) {
-                                        lastSentSequence = current.status.sequence
+                                is ClientEvent.StatusSnapshot -> {
+                                    sendSnapshot(event.emission)
+                                    if (event.emission.status.sequence > lastSentSequence) {
+                                        lastSentSequence = event.emission.status.sequence
                                     }
                                 }
                             }
@@ -91,24 +200,20 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
                 }
         }
 
-        fun enqueue(event: ClientEvent) {
-            events.trySend(event)
-        }
-
         fun close() {
-            events.close()
+            queue.close()
             senderJob?.cancel()
             senderJob = null
         }
 
-        private fun sendSnapshot(emission: UpdateStatusEmission) {
+        private suspend fun sendSnapshot(emission: UpdateStatusEmission) {
             val frame: Any = encoder?.encodeSnapshot(emission) ?: emission.status
-            ctx.send(frame)
+            sendFrame(ctx, frame)
         }
 
-        private fun sendEmission(emission: UpdateStatusEmission) {
+        private suspend fun sendEmission(emission: UpdateStatusEmission) {
             val frame: Any = encoder?.encode(emission) ?: emission.status
-            ctx.send(frame)
+            sendFrame(ctx, frame)
         }
     }
 
@@ -203,8 +308,66 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
     private val logger = KotlinLogging.logger {}
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val updater: IUpdater by injectLazy()
+    private val fallbackJsonMapper by lazy { JavalinJackson3() }
     private val sessions = ConcurrentHashMap<String, ClientSession>()
     private var job: Job? = null
+
+    // Komu: a client's arrival or departure and the shared subscription's
+    // start or cancellation happen together, so a departing last client
+    // never cancels the subscription a new client just relied on.
+    private val lifecycle = Any()
+
+    // Orders broadcast emissions and STATUS snapshot captures together so a
+    // STATUS response is never sent ahead of earlier in-flight publications.
+    private val dispatchLock = Any()
+    private var lastBroadcastedSequence = -1L
+    private val pendingStatusSnapshots = mutableListOf<PendingStatusSnapshot>()
+
+    private fun resolveJsonMapper(): JsonMapper = runCatching { Injekt.get<JsonMapper>() }.getOrDefault(fallbackJsonMapper)
+
+    internal suspend fun sendTextAwaitingAck(
+        session: Session,
+        payload: String,
+    ) {
+        if (!session.isOpen) {
+            throw IOException("WebSocket session is closed")
+        }
+        suspendCancellableCoroutine<Unit> { cont ->
+            val callback =
+                object : Callback {
+                    override fun succeed() {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+
+                    override fun fail(x: Throwable) {
+                        if (cont.isActive) cont.resumeWithException(x)
+                    }
+                }
+            try {
+                session.sendText(payload, callback)
+            } catch (t: Throwable) {
+                if (cont.isActive) cont.resumeWithException(t)
+            }
+        }
+    }
+
+    private suspend fun sendFrame(
+        ctx: WsContext,
+        frame: Any,
+    ) {
+        val jettySession = runCatching { ctx.session }.getOrNull()
+        if (jettySession != null) {
+            val payload =
+                if (frame is String) {
+                    frame
+                } else {
+                    resolveJsonMapper().toJsonString(frame, frame.javaClass)
+                }
+            sendTextAwaitingAck(jettySession, payload)
+        } else {
+            ctx.send(frame)
+        }
+    }
 
     override fun notifyClient(
         ctx: WsContext,
@@ -216,13 +379,25 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
     override fun handleRequest(ctx: WsMessageContext) {
         when (ctx.message()) {
             "STATUS" -> {
-                val session = sessions[ctx.sessionId()]
-                if (session != null) {
-                    session.enqueue(ClientEvent.StatusRequest)
-                } else if (ClientMode.from(ctx) == ClientMode.DELTA) {
-                    ctx.send(DeltaFrameEncoder().encodeSnapshot(updater.currentStatusEmission()))
-                } else {
-                    notifyClient(ctx, updater.statusDeprecated.value)
+                val handled =
+                    synchronized(dispatchLock) {
+                        val sessionId = ctx.sessionId()
+                        val session = sessions[sessionId] ?: return@synchronized false
+                        val snapshot = updater.currentStatusEmission()
+                        if (snapshot.status.sequence <= lastBroadcastedSequence) {
+                            session.queue.enqueue(ClientEvent.StatusSnapshot(snapshot))
+                        } else {
+                            pendingStatusSnapshots.add(PendingStatusSnapshot(sessionId, session, snapshot))
+                        }
+                        true
+                    }
+                if (!handled) {
+                    val snapshot = updater.currentStatusEmission()
+                    if (ClientMode.from(ctx) == ClientMode.DELTA) {
+                        ctx.send(DeltaFrameEncoder().encodeSnapshot(snapshot))
+                    } else {
+                        notifyClient(ctx, snapshot.status)
+                    }
                 }
             }
 
@@ -240,34 +415,41 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
         }
     }
 
-    // Komu: a client's arrival or departure and the shared subscription's
-    // start or cancellation happen together, so a departing last client
-    // never cancels the subscription a new client just relied on.
-    private val lifecycle = Any()
-
     override fun addClient(ctx: WsContext) {
         logger.info { ctx.sessionId() }
         synchronized(lifecycle) {
-            sessions.remove(ctx.sessionId())?.close()
+            val sessionId = ctx.sessionId()
             val mode = ClientMode.from(ctx)
             val session = ClientSession(ctx, mode)
-            clients[ctx.sessionId()] = ctx
-            sessions[ctx.sessionId()] = session
-            if (job?.isActive != true) {
-                job = start()
-            }
-            val opening = updater.currentStatusEmission()
-            session.start(scope, opening) { updater.currentStatusEmission() }
+            val opening =
+                synchronized(dispatchLock) {
+                    sessions.remove(sessionId)?.close()
+                    pendingStatusSnapshots.removeIf { it.sessionId == sessionId }
+                    clients[sessionId] = ctx
+                    sessions[sessionId] = session
+                    if (job?.isActive != true) {
+                        lastBroadcastedSequence = -1L
+                        job = start()
+                    }
+                    updater.currentStatusEmission()
+                }
+            session.start(scope, opening)
         }
     }
 
     override fun removeClient(ctx: WsContext) {
         synchronized(lifecycle) {
-            clients.remove(ctx.sessionId())
-            sessions.remove(ctx.sessionId())?.close()
-            if (sessions.isEmpty()) {
-                job?.cancel()
-                job = null
+            val sessionId = ctx.sessionId()
+            synchronized(dispatchLock) {
+                clients.remove(sessionId)
+                sessions.remove(sessionId)?.close()
+                pendingStatusSnapshots.removeIf { it.sessionId == sessionId }
+                if (sessions.isEmpty()) {
+                    job?.cancel()
+                    job = null
+                    lastBroadcastedSequence = -1L
+                    pendingStatusSnapshots.clear()
+                }
             }
         }
     }
@@ -275,8 +457,35 @@ object UpdaterSocket : Websocket<UpdateStatus>() {
     fun start(): Job =
         updater.statusEmissions
             .onEach { emission ->
-                sessions.values.forEach { session ->
-                    session.enqueue(ClientEvent.Emission(emission))
+                val (deliveredSessions, deliveredStatuses) =
+                    synchronized(dispatchLock) {
+                        val seq = emission.status.sequence
+                        val currentSessions = sessions.values.toList()
+                        currentSessions.forEach { session ->
+                            session.queue.enqueue(ClientEvent.Emission(emission))
+                        }
+                        if (seq > lastBroadcastedSequence) {
+                            lastBroadcastedSequence = seq
+                        }
+                        val readyStatuses = mutableListOf<PendingStatusSnapshot>()
+                        val iterator = pendingStatusSnapshots.iterator()
+                        while (iterator.hasNext()) {
+                            val pending = iterator.next()
+                            if (pending.snapshot.status.sequence <= lastBroadcastedSequence) {
+                                iterator.remove()
+                                if (sessions[pending.sessionId] === pending.session) {
+                                    val snapshotToDeliver =
+                                        if (pending.snapshot.status.sequence < seq) emission else pending.snapshot
+                                    pending.session.queue.enqueue(ClientEvent.StatusSnapshot(snapshotToDeliver))
+                                    readyStatuses.add(pending)
+                                }
+                            }
+                        }
+                        currentSessions to readyStatuses
+                    }
+                if (emission.isProtectedTransition) {
+                    deliveredSessions.forEach { it.queue.awaitProtectedCapacityIfNeeded() }
                 }
+                deliveredStatuses.forEach { it.session.queue.awaitProtectedCapacityIfNeeded() }
             }.launchIn(scope)
 }

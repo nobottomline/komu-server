@@ -54,8 +54,14 @@ object LibraryCommitGate {
 
     internal const val MIGRATING_PROPERTY = "komu.library.migrating"
 
+    /**
+     * Fail-closed: only an explicit `komu.library.migrating=false` attests that
+     * the host launched the steady-state library directory rather than a copy.
+     * Absent or unknown values are treated as migrating so `CHECKPOINT SYNC`
+     * still runs before [Host.prepared].
+     */
     internal fun isMigratingLaunch(propertyValue: String? = System.getProperty(MIGRATING_PROPERTY)): Boolean =
-        propertyValue.equals("true", ignoreCase = true)
+        !propertyValue.equals("false", ignoreCase = true)
 
     /**
      * Makes the database durable when startup mutated it or the host launched a

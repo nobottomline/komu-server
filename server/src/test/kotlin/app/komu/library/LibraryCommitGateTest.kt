@@ -87,10 +87,30 @@ class LibraryCommitGateTest {
     }
 
     @Test
-    fun `isMigratingLaunch parses komu library migrating system property`() {
-        assertFalse(LibraryCommitGate.isMigratingLaunch(null))
-        assertFalse(LibraryCommitGate.isMigratingLaunch("false"))
+    fun `isMigratingLaunch fails closed unless komu library migrating is explicitly false`() {
+        assertTrue(LibraryCommitGate.isMigratingLaunch(null))
+        assertTrue(LibraryCommitGate.isMigratingLaunch(""))
+        assertTrue(LibraryCommitGate.isMigratingLaunch("unknown"))
         assertTrue(LibraryCommitGate.isMigratingLaunch("true"))
         assertTrue(LibraryCommitGate.isMigratingLaunch("TRUE"))
+        assertFalse(LibraryCommitGate.isMigratingLaunch("false"))
+        assertFalse(LibraryCommitGate.isMigratingLaunch("FALSE"))
+    }
+
+    @Test
+    fun `unset migrating property still checkpoints even when didMutate is false`() {
+        val previous = System.getProperty(LibraryCommitGate.MIGRATING_PROPERTY)
+        try {
+            System.clearProperty(LibraryCommitGate.MIGRATING_PROPERTY)
+            LibraryCommitGate.host = host
+            LibraryCommitGate.publishPrepared(didMutate = false) { events += "checkpoint" }
+            assertEquals(listOf("checkpoint", "prepared"), events)
+        } finally {
+            if (previous == null) {
+                System.clearProperty(LibraryCommitGate.MIGRATING_PROPERTY)
+            } else {
+                System.setProperty(LibraryCommitGate.MIGRATING_PROPERTY, previous)
+            }
+        }
     }
 }

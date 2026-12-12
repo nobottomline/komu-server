@@ -197,12 +197,20 @@ parallelism independently:
 
 - Clients without `mode=delta` keep receiving legacy `UpdateStatus` frames
   unchanged.
-- Every WebSocket client (both legacy and delta) now has a bounded per-client
-  FIFO send queue (`capacity = 64`, `DROP_OLDEST`). The client is registered
-  before its opening snapshot is read, and its sender coroutine delivers the
-  opening snapshot first and drops any queued emission with
-  `sequence <= lastSentSequence`. This eliminates the opening-snapshot race
-  for all clients.
+- Every WebSocket client (both legacy and delta) has a bounded per-client FIFO
+  queue (`capacity = 64`) and awaits Jetty write-completion callbacks so slow
+  clients exert backpressure on their own queue. Overflow may evict only
+  ordinary progress frames; cancellation/terminal transitions (`CANCELLING`,
+  `CANCELLED`, `COMPLETED`, `FAILED`) and captured `"STATUS"` responses are
+  never evicted (in either the updater forwarder or the per-client queue) and
+  apply backpressure outside `runLock`.
+- `"STATUS"` captures its snapshot at the broadcast ordering point and is
+  released only after all earlier publications have been enqueued, so a
+  `"STATUS"` response can never overtake `CANCELLING`.
+- The client is registered before its opening snapshot is read, and its sender
+  coroutine delivers the opening snapshot first and drops any queued emission
+  with `sequence <= lastSentSequence`. This eliminates the opening-snapshot
+  race for all clients.
 - Delta clients receive `UpdateStatusDeltaFrame` (`frameType` `"snapshot"` or
   `"delta"`, `running`, `runId`, `runState`, `sequence`, `serverInstanceId`,
   `counts`, `mangaStatuses`, `mangas`).
@@ -223,8 +231,10 @@ parallelism independently:
   through while keeping single-argument `search(query)` callers unchanged.
 - **Lazy BouncyCastle registration.** `ServerSetup` no longer registers
   `BouncyCastleProvider` eagerly at boot. `ExtensionCryptoProvider.ensureInstalled()`
-  registers it idempotently under a lock before first extension class loading in
-  `PackageTools.loadExtensionSources`, so concurrent extension loads never see a
+  registers it idempotently under a lock before extension class loading in both
+  `PackageTools.loadExtensionSources` and `ExtensionJarShadowValidator.validate`
+  (after artifact identity checks, before `Class.forName`), so neither first
+  signed-JAR preflight nor concurrent extension loads see a missing or
   partially registered provider.
 - **Lazy `LocalizationHelper`.** `supportedLocales` loads via a thread-safe
   `lazy` delegate on first locale lookup; `initialize()` is a no-op.
@@ -235,13 +245,14 @@ parallelism independently:
   so `TemplateEngine.createPrecompiled` is deferred unless a template route is
   actually requested.
 - **Conditional `CHECKPOINT SYNC`.** `LibraryCommitGate.publishPrepared` runs
-  `CHECKPOINT SYNC` whenever `isMigrating` (`-Dkomu.library.migrating=true`) or
-  `didMutate` (any app migration, Exposed DB migration or unverified ledger,
-  extension activation recovery / stale marker cleanup, or `LocalSource.register()`
-  DB insert) is `true`. On a verified steady-state non-migrating launch with
-  zero startup mutations, `CHECKPOINT SYNC` is skipped while `host.prepared()`
-  is still called. `didMutate` defaults to `true` so unmigrated callers stay
-  fail-safe.
+  `CHECKPOINT SYNC` whenever `isMigrating` or `didMutate` (any app migration,
+  Exposed DB migration or unverified ledger, extension activation recovery /
+  stale marker cleanup, or `LocalSource.register()` DB insert) is `true`.
+  `isMigrating` is fail-closed: only an explicit `-Dkomu.library.migrating=false`
+  attests a steady-state non-copy launch; absent or unknown values are treated
+  as migrating. On a verified steady-state launch with zero startup mutations,
+  `CHECKPOINT SYNC` is skipped while `host.prepared()` is still called.
+  `didMutate` defaults to `true` so unmigrated callers stay fail-safe.
 - **Startup phase timing telemetry.** `StartupPhaseTimer` logs one privacy-safe
   `INFO` line after `javalinSetup()`:
   `Startup phases (ms): config=… koin=… androidCompat=… conf=… db=… localSource=… checkpoint=… javalin=… total=…`.

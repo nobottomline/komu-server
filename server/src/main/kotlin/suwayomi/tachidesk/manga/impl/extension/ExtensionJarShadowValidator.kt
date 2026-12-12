@@ -11,6 +11,7 @@ import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.SourceFactory
 import suwayomi.tachidesk.manga.impl.util.ChildFirstURLClassLoader
+import suwayomi.tachidesk.manga.impl.util.ExtensionCryptoProvider
 import suwayomi.tachidesk.manga.model.dataclass.ExtensionInfo
 import java.nio.file.Path
 
@@ -49,6 +50,8 @@ internal object ExtensionJarShadowValidator {
                 expected.extensionLib,
             ) == artifact.classFQName,
         ) { "Authenticated extension class differs from its resolved identity" }
+
+        ExtensionCryptoProvider.ensureInstalled()
 
         val sources =
             ChildFirstURLClassLoader(arrayOf(jarPath.toUri().toURL())).use { loader ->
