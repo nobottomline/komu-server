@@ -57,7 +57,7 @@ object ExtensionsList {
                 refreshedStores.add(store)
             } catch (e: Exception) {
                 logger.warn(e) {
-                    "Failed to fetch extensions for store: ${store.indexUrl}"
+                    "Failed to fetch extensions for store (host=${ExtensionStoreEgress.sanitizedHostForLog(store.indexUrl)})"
                 }
             }
         }
@@ -110,6 +110,13 @@ object ExtensionsList {
         }
 
     internal suspend fun reconcileExtensionDatabase(
+        foundExtensions: List<ExtensionInfo>,
+        refreshedStores: List<ExtensionStore>? = null,
+    ) {
+        reconcileExtensionDatabaseBlocking(foundExtensions, refreshedStores)
+    }
+
+    internal fun reconcileExtensionDatabaseBlocking(
         foundExtensions: List<ExtensionInfo>,
         refreshedStores: List<ExtensionStore>? = null,
     ) {
@@ -328,9 +335,30 @@ object ExtensionsList {
                 val obsoleteExtensions = extensionsToRemove[true].orEmpty()
                 if (obsoleteExtensions.isNotEmpty()) {
                     obsoleteExtensions.forEach(updateMap::remove)
-                    ExtensionTable.update({ ExtensionTable.pkgName inList obsoleteExtensions }) {
-                        it[hasUpdate] = false
-                        it[isObsolete] = true
+                    val configuredStoreUrls =
+                        ExtensionStoreTable.selectAll().mapTo(mutableSetOf()) {
+                            it[ExtensionStoreTable.indexUrl]
+                        }
+                    val obsoleteFromRemovedStores =
+                        obsoleteExtensions.filter { pkg ->
+                            val storeUrl = installedExtensions[pkg]?.get(ExtensionTable.storeIndexUrl)
+                            storeUrl != null && storeUrl !in configuredStoreUrls
+                        }
+                    val obsoleteFromActiveStores = obsoleteExtensions - obsoleteFromRemovedStores.toSet()
+                    if (obsoleteFromActiveStores.isNotEmpty()) {
+                        ExtensionTable.update({ ExtensionTable.pkgName inList obsoleteFromActiveStores }) {
+                            it[hasUpdate] = false
+                            it[isObsolete] = true
+                        }
+                    }
+                    if (obsoleteFromRemovedStores.isNotEmpty()) {
+                        ExtensionTable.update({ ExtensionTable.pkgName inList obsoleteFromRemovedStores }) {
+                            it[hasUpdate] = false
+                            it[isObsolete] = true
+                            it[storeIndexUrl] = null
+                            it[apkUrl] = null
+                            it[jarUrl] = null
+                        }
                     }
                 }
 

@@ -1,7 +1,11 @@
 package suwayomi.tachidesk.manga.impl.extension
 
 import com.sun.net.httpserver.HttpServer
+import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
 import kotlinx.coroutines.runBlocking
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.Test
@@ -42,6 +46,13 @@ class ExtensionStoreEgressTest {
             }
             createContext("/too-big") { ex ->
                 val body = ByteArray(256) { 1 }
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            createContext("/echo-headers") { ex ->
+                val cookie = ex.requestHeaders.getFirst("Cookie").orEmpty()
+                val ua = ex.requestHeaders.getFirst("User-Agent").orEmpty()
+                val body = "cookie=$cookie|ua=$ua".toByteArray()
                 ex.sendResponseHeaders(200, body.size.toLong())
                 ex.responseBody.use { it.write(body) }
             }
@@ -98,16 +109,17 @@ class ExtensionStoreEgressTest {
     }
 
     @Test
-    fun `default egress blocks loopback before connecting`() =
+    fun `default egress blocks loopback before connecting`() {
         runBlocking {
             val egress = ExtensionStoreEgress.default()
             assertFailsWith<ExtensionStoreEgressRefused> {
                 egress.getBytes(OkHttpClient(), "${base()}/ok")
             }
         }
+    }
 
     @Test
-    fun `enforces redirect cycle detection, hop policy and maximum payload size`() =
+    fun `enforces redirect cycle detection, hop policy and maximum payload size`() {
         runBlocking {
             val client = OkHttpClient()
             val permissive = ExtensionStoreEgress(requireHttps = false, isAllowedAddress = { true }, maximumBytes = 64)
@@ -134,9 +146,10 @@ class ExtensionStoreEgressTest {
                 blockSecondHop.getBytes(client, "${base()}/redirect-private")
             }
         }
+    }
 
     @Test
-    fun `sibling url rewriting preserves path case and segments`() {
+    fun `sibling url rewriting preserves path case and segments and handles uppercase REPO JSON`() {
         assertEquals(
             "https://example.org/MyRepo/Main/repo.json",
             ExtensionStoreEgress.siblingRepoJsonUrl("https://example.org/MyRepo/Main/index.min.json"),
@@ -144,6 +157,18 @@ class ExtensionStoreEgressTest {
         assertEquals(
             "https://example.org/MyRepo/Main/index.min.json",
             ExtensionStoreEgress.siblingLegacyIndexUrl("https://example.org/MyRepo/Main/repo.json"),
+        )
+        assertEquals(
+            "https://example.org/MyRepo/Main/index.min.json",
+            ExtensionStoreEgress.siblingLegacyIndexUrl("https://example.org/MyRepo/Main/REPO.JSON"),
+        )
+        assertEquals(
+            "https://example.org/MyRepo/Main",
+            ExtensionStoreEgress.legacyStoreBaseUrl("https://example.org/MyRepo/Main/REPO.JSON"),
+        )
+        assertEquals(
+            "https://example.org",
+            ExtensionStoreEgress.legacyStoreBaseUrl("https://example.org/REPO.JSON"),
         )
     }
 
@@ -231,4 +256,36 @@ class ExtensionStoreEgressTest {
                 assertEquals(0, accepted.get(), "refused numeric IPv4 must never receive a TCP connection")
             }
         }
+
+    @Test
+    fun `preserves cookie jar and user agent for Cloudflare clearance while skipping custom interceptors`() {
+        runBlocking {
+            val jar =
+                object : CookieJar {
+                    override fun saveFromResponse(
+                        url: HttpUrl,
+                        cookies: List<Cookie>,
+                    ) = Unit
+
+                    override fun loadForRequest(url: HttpUrl): List<Cookie> =
+                        listOf(
+                            Cookie
+                                .Builder()
+                                .name("cf_clearance")
+                                .value("token-123")
+                                .domain(url.host)
+                                .build(),
+                        )
+                }
+            val referenceClient =
+                OkHttpClient
+                    .Builder()
+                    .cookieJar(jar)
+                    .addInterceptor(UserAgentInterceptor { "KomuTestUA/1.0" })
+                    .build()
+            val permissive = ExtensionStoreEgress(requireHttps = false, isAllowedAddress = { true }, maximumBytes = 256)
+            val echoed = permissive.getBytes(referenceClient, "${base()}/echo-headers").decodeToString()
+            assertEquals("cookie=cf_clearance=token-123|ua=KomuTestUA/1.0", echoed)
+        }
+    }
 }

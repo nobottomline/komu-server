@@ -149,13 +149,23 @@ object Extension {
             }
 
             ExtensionInstallArtifactPolicy.Kind.APK -> {
-                check(storeRegistered) {
+                val requiredStoreUrl = extension[ExtensionTable.storeIndexUrl]
+                check(storeRegistered && requiredStoreUrl != null) {
                     "Extension store for $pkgName is no longer registered"
                 }
-                installExtension(operation.forceReinstall, InstallOrigin.PUBLISHED_STORE) {
+                installExtension(
+                    forceReinstall = operation.forceReinstall,
+                    origin = InstallOrigin.PUBLISHED_STORE,
+                    requiredStoreIndexUrl = requiredStoreUrl,
+                ) {
                     val apk = fetchExtensionFile(selectedArtifact.url)
-                    val packageInfo = getPackageInfo(apk)
-                    ExtensionPackage.Apk(apk, packageInfo)
+                    try {
+                        val packageInfo = getPackageInfo(apk)
+                        ExtensionPackage.Apk(apk, packageInfo)
+                    } catch (e: Throwable) {
+                        runCatching { apk.deleteIfExists() }
+                        throw e
+                    }
                 }
             }
         }
@@ -335,184 +345,198 @@ object Extension {
         }
     }
 
-    private suspend fun installExtension(
+    internal suspend fun installExtension(
         forceReinstall: Boolean = false,
         origin: InstallOrigin = InstallOrigin.PUBLISHED_STORE,
+        requiredStoreIndexUrl: String? = null,
         fetchPackage: suspend () -> ExtensionPackage,
     ): String =
         installMutex.withLock {
             val extPackage = fetchPackage()
-            val metadata = extPackage.metadata
-            val pkgName = metadata.packageName
+            try {
+                val metadata = extPackage.metadata
+                val pkgName = metadata.packageName
 
-            if (!metadata.reqFeatures.contains(EXTENSION_FEATURE)) {
-                extPackage.file.deleteExisting()
-                throw Exception("This file is not a Tachiyomi extension")
-            }
+                if (requiredStoreIndexUrl != null) {
+                    val stillRegistered =
+                        transaction {
+                            suwayomi.tachidesk.manga.model.table.ExtensionStoreTable
+                                .selectAll()
+                                .where {
+                                    suwayomi.tachidesk.manga.model.table.ExtensionStoreTable.indexUrl eq requiredStoreIndexUrl
+                                }.any()
+                        }
+                    check(stillRegistered) {
+                        "Extension store for $pkgName is no longer registered"
+                    }
+                }
 
-            val libVersion = metadata.versionName.substringBeforeLast('.').toDouble()
-            if (libVersion < LIB_VERSION_MIN || libVersion > LIB_VERSION_MAX) {
-                extPackage.file.deleteExisting()
-                throw Exception(
-                    "Lib version is $libVersion, while only versions " +
-                        "$LIB_VERSION_MIN to $LIB_VERSION_MAX are allowed",
-                )
-            }
+                if (!metadata.reqFeatures.contains(EXTENSION_FEATURE)) {
+                    throw Exception("This file is not a Tachiyomi extension")
+                }
 
-            var contentWarning =
-                extPackage.metadata
-                    .metaData
-                    .getInt(METADATA_CONTENT_WARNING)
-            if (contentWarning == 0) {
-                contentWarning = extPackage.metadata
-                    .metaData
-                    .getString(METADATA_CONTENT_WARNING)
-                    ?.toIntOrNull() ?: 0
+                val libVersion = metadata.versionName.substringBeforeLast('.').toDouble()
+                if (libVersion < LIB_VERSION_MIN || libVersion > LIB_VERSION_MAX) {
+                    throw Exception(
+                        "Lib version is $libVersion, while only versions " +
+                            "$LIB_VERSION_MIN to $LIB_VERSION_MAX are allowed",
+                    )
+                }
+
+                var contentWarning =
+                    extPackage.metadata
+                        .metaData
+                        .getInt(METADATA_CONTENT_WARNING)
                 if (contentWarning == 0) {
                     contentWarning = extPackage.metadata
                         .metaData
-                        .getString(METADATA_NSFW)
+                        .getString(METADATA_CONTENT_WARNING)
                         ?.toIntOrNull() ?: 0
-                }
-            }
-
-            val sourceClass =
-                metadata.metaData
-                    .getString(METADATA_SOURCE_CLASS)!!
-                    .trim()
-
-            val className =
-                if (sourceClass.startsWith(".")) {
-                    pkgName + sourceClass
-                } else {
-                    sourceClass
-                }
-
-            val extensionName =
-                metadata.metaData.getString(METADATA_NAME)
-                    ?: metadata.label?.substringAfter("Tachiyomi: ")
-                    ?: throw Exception("Could not resolve extension name")
-
-            val extensionLibVersion =
-                metadata.metaData
-                    .getString(METADATA_EXTENSION_LIB)
-                    .takeUnless { it == "0" }
-                    ?: metadata.versionName.substringBeforeLast('.')
-
-            val previousRecord =
-                transaction {
-                    ExtensionTable
-                        .selectAll()
-                        .where { ExtensionTable.pkgName eq pkgName }
-                        .firstOrNull()
-                }
-            val isInstalled = previousRecord?.get(ExtensionTable.isInstalled) ?: false
-
-            if (isInstalled) {
-                if (origin == InstallOrigin.PUBLISHED_STORE && forceReinstall &&
-                    previousRecord[ExtensionTable.isCustomPinned] == false &&
-                    metadata.versionCode.toLong() <= previousRecord[ExtensionTable.versionCode]
-                ) {
-                    extPackage.file.deleteExisting()
-                    return@withLock pkgName
-                }
-                if (!forceReinstall) {
-                    extPackage.file.deleteExisting()
-                    return@withLock pkgName
-                }
-            }
-
-            logger.debug { "Main class for extension is $className" }
-
-            val extensionsRoot = Path(applicationDirs.extensionsRoot).toAbsolutePath().normalize()
-            extensionsRoot.createDirectories()
-            val stagedJar =
-                java.nio.file.Files
-                    .createTempFile(extensionsRoot, ".$pkgName.install-", ".staging.jar")
-            val apkName =
-                when (extPackage) {
-                    is ExtensionPackage.Apk -> extPackage.file.name
-                    is ExtensionPackage.Jar -> extPackage.file.name.removeSuffix(".jar") + ".apk"
-                }
-            val activeJar = extensionsRoot / (apkName.substringBefore(".apk") + ".jar")
-            val previousJar =
-                previousRecord
-                    ?.get(ExtensionTable.apkName)
-                    ?.substringBefore(".apk")
-                    ?.let { extensionsRoot / "$it.jar" }
-            val previousSourceIds =
-                previousRecord
-                    ?.let { record ->
-                        transaction {
-                            SourceTable
-                                .selectAll()
-                                .where { SourceTable.extension eq record[ExtensionTable.id].value }
-                                .map { it[SourceTable.id].value }
-                        }
-                    }.orEmpty()
-
-            try {
-                // createTempFile reserves an unguessable name; converters expect
-                // to create their output themselves.
-                stagedJar.deleteExisting()
-                extPackage.prepareJar(stagedJar)
-                val sources = loadSources(stagedJar, className)
-
-                // Validation must not leave a classloader cached under the staging
-                // path. Runtime loading happens lazily from the committed path.
-                PackageTools.jarLoaderMap.remove(stagedJar.absolutePathString())?.close()
-
-                ExtensionArtifactActivation.commit(
-                    packageName = pkgName,
-                    databaseIdentity = activationDatabaseIdentity(),
-                    stagedArtifact = stagedJar,
-                    activeArtifact = activeJar,
-                    previousArtifact = previousJar?.takeIf { isInstalled },
-                    commitMetadata = { markerKey ->
-                        setupJar(
-                            sources = sources,
-                            className = className,
-                            extensionName = extensionName,
-                            extensionLibVersion = extensionLibVersion,
-                            apkName = apkName,
-                            pkgName = pkgName,
-                            versionName = metadata.versionName,
-                            versionCode = metadata.versionCode,
-                            contentWarning = contentWarning,
-                            origin = origin,
-                            activationMarkerKey = markerKey,
-                        )
-                    },
-                    isCommitMarkerPresent = ::isActivationMarkerPresent,
-                    removeCommitMarker = ::removeActivationMarker,
-                    confirmDurable = DatabaseDurability::syncCommitted,
-                )
-
-                previousJar?.let { oldJar ->
-                    runCatching { PackageTools.jarLoaderMap.remove(oldJar.absolutePathString())?.close() }
-                        .onFailure { logger.warn(it) { "Failed to close the previous classloader for $pkgName" } }
-                    // An installed previous artifact belongs to the activation
-                    // journal, which retires it only once the commit is durable
-                    // (Komu review 5); only a stale, uninstalled one is removed here.
-                    if (oldJar != activeJar && !isInstalled) {
-                        runCatching { oldJar.deleteIfExists() }
-                            .onFailure { logger.warn(it) { "Failed to remove the retired JAR for $pkgName" } }
+                    if (contentWarning == 0) {
+                        contentWarning = extPackage.metadata
+                            .metaData
+                            .getString(METADATA_NSFW)
+                            ?.toIntOrNull() ?: 0
                     }
                 }
-                previousSourceIds.forEach { sourceId ->
-                    runCatching { GetSource.unregisterSource(sourceId) }
+
+                val sourceClass =
+                    metadata.metaData
+                        .getString(METADATA_SOURCE_CLASS)!!
+                        .trim()
+
+                val className =
+                    if (sourceClass.startsWith(".")) {
+                        pkgName + sourceClass
+                    } else {
+                        sourceClass
+                    }
+
+                val extensionName =
+                    metadata.metaData.getString(METADATA_NAME)
+                        ?: metadata.label?.substringAfter("Tachiyomi: ")
+                        ?: throw Exception("Could not resolve extension name")
+
+                val extensionLibVersion =
+                    metadata.metaData
+                        .getString(METADATA_EXTENSION_LIB)
+                        .takeUnless { it == "0" }
+                        ?: metadata.versionName.substringBeforeLast('.')
+
+                val previousRecord =
+                    transaction {
+                        ExtensionTable
+                            .selectAll()
+                            .where { ExtensionTable.pkgName eq pkgName }
+                            .firstOrNull()
+                    }
+                val isInstalled = previousRecord?.get(ExtensionTable.isInstalled) ?: false
+
+                if (isInstalled) {
+                    if (origin == InstallOrigin.PUBLISHED_STORE && forceReinstall &&
+                        previousRecord[ExtensionTable.isCustomPinned] == false &&
+                        metadata.versionCode.toLong() <= previousRecord[ExtensionTable.versionCode]
+                    ) {
+                        return@withLock pkgName
+                    }
+                    if (!forceReinstall) {
+                        return@withLock pkgName
+                    }
                 }
-                ExtensionsList.updateMap.remove(pkgName)
-                runCatching { cachePackageIcon(extPackage) }
-                    .onFailure { logger.warn(it) { "Failed to cache the activated extension icon for $pkgName" } }
-            } catch (e: Throwable) {
-                PackageTools.jarLoaderMap.remove(stagedJar.absolutePathString())?.close()
-                stagedJar.deleteIfExists()
-                throw e
+
+                logger.debug { "Main class for extension is $className" }
+
+                val extensionsRoot = Path(applicationDirs.extensionsRoot).toAbsolutePath().normalize()
+                extensionsRoot.createDirectories()
+                val stagedJar =
+                    java.nio.file.Files
+                        .createTempFile(extensionsRoot, ".$pkgName.install-", ".staging.jar")
+                val apkName =
+                    when (extPackage) {
+                        is ExtensionPackage.Apk -> extPackage.file.name
+                        is ExtensionPackage.Jar -> extPackage.file.name.removeSuffix(".jar") + ".apk"
+                    }
+                val activeJar = extensionsRoot / (apkName.substringBefore(".apk") + ".jar")
+                val previousJar =
+                    previousRecord
+                        ?.get(ExtensionTable.apkName)
+                        ?.substringBefore(".apk")
+                        ?.let { extensionsRoot / "$it.jar" }
+                val previousSourceIds =
+                    previousRecord
+                        ?.let { record ->
+                            transaction {
+                                SourceTable
+                                    .selectAll()
+                                    .where { SourceTable.extension eq record[ExtensionTable.id].value }
+                                    .map { it[SourceTable.id].value }
+                            }
+                        }.orEmpty()
+
+                try {
+                    // createTempFile reserves an unguessable name; converters expect
+                    // to create their output themselves.
+                    stagedJar.deleteExisting()
+                    extPackage.prepareJar(stagedJar)
+                    val sources = loadSources(stagedJar, className)
+
+                    // Validation must not leave a classloader cached under the staging
+                    // path. Runtime loading happens lazily from the committed path.
+                    PackageTools.jarLoaderMap.remove(stagedJar.absolutePathString())?.close()
+
+                    ExtensionArtifactActivation.commit(
+                        packageName = pkgName,
+                        databaseIdentity = activationDatabaseIdentity(),
+                        stagedArtifact = stagedJar,
+                        activeArtifact = activeJar,
+                        previousArtifact = previousJar?.takeIf { isInstalled },
+                        commitMetadata = { markerKey ->
+                            setupJar(
+                                sources = sources,
+                                className = className,
+                                extensionName = extensionName,
+                                extensionLibVersion = extensionLibVersion,
+                                apkName = apkName,
+                                pkgName = pkgName,
+                                versionName = metadata.versionName,
+                                versionCode = metadata.versionCode,
+                                contentWarning = contentWarning,
+                                origin = origin,
+                                activationMarkerKey = markerKey,
+                                requiredStoreIndexUrl = requiredStoreIndexUrl,
+                            )
+                        },
+                        isCommitMarkerPresent = ::isActivationMarkerPresent,
+                        removeCommitMarker = ::removeActivationMarker,
+                        confirmDurable = DatabaseDurability::syncCommitted,
+                    )
+
+                    previousJar?.let { oldJar ->
+                        runCatching { PackageTools.jarLoaderMap.remove(oldJar.absolutePathString())?.close() }
+                            .onFailure { logger.warn(it) { "Failed to close the previous classloader for $pkgName" } }
+                        // An installed previous artifact belongs to the activation
+                        // journal, which retires it only once the commit is durable
+                        // (Komu review 5); only a stale, uninstalled one is removed here.
+                        if (oldJar != activeJar && !isInstalled) {
+                            runCatching { oldJar.deleteIfExists() }
+                                .onFailure { logger.warn(it) { "Failed to remove the retired JAR for $pkgName" } }
+                        }
+                    }
+                    previousSourceIds.forEach { sourceId ->
+                        runCatching { GetSource.unregisterSource(sourceId) }
+                    }
+                    ExtensionsList.updateMap.remove(pkgName)
+                    runCatching { cachePackageIcon(extPackage) }
+                        .onFailure { logger.warn(it) { "Failed to cache the activated extension icon for $pkgName" } }
+                } catch (e: Throwable) {
+                    PackageTools.jarLoaderMap.remove(stagedJar.absolutePathString())?.close()
+                    stagedJar.deleteIfExists()
+                    throw e
+                }
+                pkgName
             } finally {
-                extPackage.file.deleteIfExists()
+                runCatching { extPackage.file.deleteIfExists() }
             }
-            pkgName
         }
 
     private fun loadSources(
@@ -537,6 +561,7 @@ object Extension {
         contentWarning: Int,
         origin: InstallOrigin,
         activationMarkerKey: String,
+        requiredStoreIndexUrl: String? = null,
     ) {
         val langs = sources.map { it.lang }.toSet()
         val extensionLang =
@@ -556,13 +581,42 @@ object Extension {
                 .ifEmpty { null }
         val isCustomPinned = origin == InstallOrigin.EXTERNAL_UPLOAD
 
-        // update extension info
-        transaction {
-            if (ExtensionTable.selectAll().where { ExtensionTable.pkgName eq pkgName }.firstOrNull() == null) {
-                ExtensionTable.insert {
+        // update extension info (serialized with store mutations when activating a published store APK)
+        val commitBlock: () -> Unit = {
+            transaction {
+                if (requiredStoreIndexUrl != null) {
+                    val stillRegistered =
+                        suwayomi.tachidesk.manga.model.table.ExtensionStoreTable
+                            .selectAll()
+                            .where {
+                                suwayomi.tachidesk.manga.model.table.ExtensionStoreTable.indexUrl eq requiredStoreIndexUrl
+                            }.any()
+                    check(stillRegistered) {
+                        "Extension store for $pkgName is no longer registered"
+                    }
+                }
+                if (ExtensionTable.selectAll().where { ExtensionTable.pkgName eq pkgName }.firstOrNull() == null) {
+                    ExtensionTable.insert {
+                        it[this.apkName] = apkName
+                        it[name] = extensionName
+                        it[this.pkgName] = pkgName
+                        it[this.versionName] = versionName
+                        it[this.versionCode] = versionCode.toLong()
+                        it[extensionLib] = extensionLibVersion
+                        it[lang] = extensionLang
+                        it[this.contentWarning] = normalizedContentWarning.ordinal
+                        it[isNsfw] = isLegacyNsfw
+                        it[this.baseUrl] = baseUrl
+                        it[this.sourceLangs] = sourceLangs
+                        it[this.isCustomPinned] = isCustomPinned
+                    }
+                }
+
+                ExtensionTable.update({ ExtensionTable.pkgName eq pkgName }) {
                     it[this.apkName] = apkName
+                    it[this.isInstalled] = true
+                    it[this.classFQName] = className
                     it[name] = extensionName
-                    it[this.pkgName] = pkgName
                     it[this.versionName] = versionName
                     it[this.versionCode] = versionCode.toLong()
                     it[extensionLib] = extensionLibVersion
@@ -572,50 +626,39 @@ object Extension {
                     it[this.baseUrl] = baseUrl
                     it[this.sourceLangs] = sourceLangs
                     it[this.isCustomPinned] = isCustomPinned
+                    it[hasUpdate] = false
+                    it[isObsolete] = false
+                }
+                val extensionId =
+                    ExtensionTable
+                        .select(
+                            ExtensionTable.id,
+                        ).where { ExtensionTable.pkgName eq pkgName }
+                        .first()[ExtensionTable.id]
+                        .value
+
+                SourceTable.deleteWhere { SourceTable.extension eq extensionId }
+                sources.forEach { httpSource ->
+                    SourceTable.insert {
+                        it[id] = httpSource.id
+                        it[name] = httpSource.name
+                        it[lang] = httpSource.lang
+                        it[extension] = extensionId
+                        it[this.contentWarning] = normalizedContentWarning.ordinal
+                        it[isNsfw] = isLegacyNsfw
+                    }
+                    logger.debug { "Installed source ${httpSource.name} (${httpSource.lang}) with id:${httpSource.id}" }
+                }
+                ExtensionActivationMarkerTable.insert {
+                    it[markerKey] = activationMarkerKey
+                    it[packageName] = pkgName
                 }
             }
-
-            ExtensionTable.update({ ExtensionTable.pkgName eq pkgName }) {
-                it[this.apkName] = apkName
-                it[this.isInstalled] = true
-                it[this.classFQName] = className
-                it[name] = extensionName
-                it[this.versionName] = versionName
-                it[this.versionCode] = versionCode.toLong()
-                it[extensionLib] = extensionLibVersion
-                it[lang] = extensionLang
-                it[this.contentWarning] = normalizedContentWarning.ordinal
-                it[isNsfw] = isLegacyNsfw
-                it[this.baseUrl] = baseUrl
-                it[this.sourceLangs] = sourceLangs
-                it[this.isCustomPinned] = isCustomPinned
-                it[hasUpdate] = false
-                it[isObsolete] = false
-            }
-            val extensionId =
-                ExtensionTable
-                    .select(
-                        ExtensionTable.id,
-                    ).where { ExtensionTable.pkgName eq pkgName }
-                    .first()[ExtensionTable.id]
-                    .value
-
-            SourceTable.deleteWhere { SourceTable.extension eq extensionId }
-            sources.forEach { httpSource ->
-                SourceTable.insert {
-                    it[id] = httpSource.id
-                    it[name] = httpSource.name
-                    it[lang] = httpSource.lang
-                    it[extension] = extensionId
-                    it[this.contentWarning] = normalizedContentWarning.ordinal
-                    it[isNsfw] = isLegacyNsfw
-                }
-                logger.debug { "Installed source ${httpSource.name} (${httpSource.lang}) with id:${httpSource.id}" }
-            }
-            ExtensionActivationMarkerTable.insert {
-                it[markerKey] = activationMarkerKey
-                it[packageName] = pkgName
-            }
+        }
+        if (requiredStoreIndexUrl != null) {
+            ExtensionStoreArtifactLedger.withMutationLock(commitBlock)
+        } else {
+            commitBlock()
         }
     }
 

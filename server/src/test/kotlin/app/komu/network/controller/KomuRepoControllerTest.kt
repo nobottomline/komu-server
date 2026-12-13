@@ -1,5 +1,6 @@
 package app.komu.network.controller
 
+import com.sun.net.httpserver.HttpServer
 import io.javalin.http.HttpStatus
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.exposed.v1.core.eq
@@ -9,16 +10,30 @@ import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
+import suwayomi.tachidesk.manga.impl.extension.Extension
+import suwayomi.tachidesk.manga.impl.extension.ExtensionStoreEgress
 import suwayomi.tachidesk.manga.impl.extension.ExtensionStoreService
+import suwayomi.tachidesk.manga.impl.extension.ExtensionsList
+import suwayomi.tachidesk.manga.impl.util.AndroidManifestParser
+import suwayomi.tachidesk.manga.model.dataclass.ContentWarning
+import suwayomi.tachidesk.manga.model.dataclass.ExtensionInfo
 import suwayomi.tachidesk.manga.model.dataclass.ExtensionStore
 import suwayomi.tachidesk.manga.model.table.ExtensionStoreTable
 import suwayomi.tachidesk.manga.model.table.ExtensionTable
+import suwayomi.tachidesk.server.ApplicationDirs
 import suwayomi.tachidesk.server.serverConfig
 import suwayomi.tachidesk.test.ApplicationTest
+import uy.kohesive.injekt.injectLazy
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.io.path.Path
+import kotlin.io.path.div
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -259,6 +274,263 @@ class KomuRepoControllerTest : ApplicationTest() {
         )) {
             val outcome = KomuRepoController.addRepo(bad, fetchStore = { error("must not fetch") }, onAdded = {})
             assertEquals(HttpStatus.BAD_REQUEST, outcome.status, bad)
+        }
+    }
+
+    @Test
+    fun `DELETE promotes shared extension from remaining store across both REST and GraphQL removal`() {
+        runBlocking {
+            val storeAUrl = "https://store-a.example.org/index.pb"
+            val storeBUrl = "https://store-b.example.org/index.pb"
+            val sharedPkg = "eu.kanade.tachiyomi.extension.test.shared"
+            val onlyAPkg = "eu.kanade.tachiyomi.extension.test.onlya"
+            createdUrls.addAll(listOf(storeAUrl, storeBUrl))
+
+            val storeA = fakeStore(storeAUrl, signingKey = "a".repeat(64))
+            val storeB = fakeStore(storeBUrl, signingKey = "b".repeat(64))
+            assertEquals(HttpStatus.CREATED, KomuRepoController.addRepo(storeAUrl, fetchStore = { storeA }, onAdded = {}).status)
+            assertEquals(HttpStatus.CREATED, KomuRepoController.addRepo(storeBUrl, fetchStore = { storeB }, onAdded = {}).status)
+
+            try {
+                ExtensionsList.reconcileExtensionDatabase(
+                    listOf(
+                        ExtensionInfo(
+                            storeIndexUrl = storeAUrl,
+                            name = "Shared v2",
+                            pkgName = sharedPkg,
+                            apkUrl = "https://store-a.example.org/shared.apk",
+                            jarUrl = null,
+                            iconUrl = "https://store-a.example.org/shared.png",
+                            extensionLib = "1.6",
+                            versionCode = 2,
+                            versionName = "1.6.2",
+                            lang = "en",
+                            contentWarning = ContentWarning.SAFE,
+                            sources = emptyList(),
+                        ),
+                        ExtensionInfo(
+                            storeIndexUrl = storeBUrl,
+                            name = "Shared v1",
+                            pkgName = sharedPkg,
+                            apkUrl = "https://store-b.example.org/shared.apk",
+                            jarUrl = null,
+                            iconUrl = "https://store-b.example.org/shared.png",
+                            extensionLib = "1.6",
+                            versionCode = 1,
+                            versionName = "1.6.1",
+                            lang = "en",
+                            contentWarning = ContentWarning.SAFE,
+                            sources = emptyList(),
+                        ),
+                        ExtensionInfo(
+                            storeIndexUrl = storeAUrl,
+                            name = "Only A",
+                            pkgName = onlyAPkg,
+                            apkUrl = "https://store-a.example.org/onlya.apk",
+                            jarUrl = null,
+                            iconUrl = "https://store-a.example.org/onlya.png",
+                            extensionLib = "1.6",
+                            versionCode = 1,
+                            versionName = "1.6.1",
+                            lang = "en",
+                            contentWarning = ContentWarning.SAFE,
+                            sources = emptyList(),
+                        ),
+                    ),
+                    listOf(storeA, storeB),
+                )
+
+                // REST DELETE of store A removes A-only entry and promotes shared entry to store B.
+                assertEquals(HttpStatus.OK, KomuRepoController.removeRepo(storeAUrl).status)
+                transaction {
+                    assertFalse(ExtensionTable.selectAll().where { ExtensionTable.pkgName eq onlyAPkg }.any())
+                    val sharedRow = ExtensionTable.selectAll().where { ExtensionTable.pkgName eq sharedPkg }.single()
+                    assertEquals(storeBUrl, sharedRow[ExtensionTable.storeIndexUrl])
+                    assertEquals("https://store-b.example.org/shared.apk", sharedRow[ExtensionTable.apkUrl])
+                }
+
+                // GraphQL-style removal of store B immediately removes the now-orphaned shared entry.
+                ExtensionStoreService.removeAndSyncPrefs(storeBUrl)
+                transaction {
+                    assertFalse(ExtensionTable.selectAll().where { ExtensionTable.pkgName eq sharedPkg }.any())
+                }
+            } finally {
+                transaction {
+                    ExtensionTable.deleteWhere { ExtensionTable.pkgName eq sharedPkg }
+                    ExtensionTable.deleteWhere { ExtensionTable.pkgName eq onlyAPkg }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `concurrent DELETE during syncPrefsToDb does not resurrect deleted store`() {
+        runBlocking {
+            val enteredFetch = CountDownLatch(1)
+            val allowFetchReply = CountDownLatch(1)
+            lateinit var canonicalIndexUrl: String
+            val httpServer =
+                HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0).apply {
+                    createContext("/repo.json") { ex ->
+                        enteredFetch.countDown()
+                        allowFetchReply.await(5, TimeUnit.SECONDS)
+                        val body =
+                            """{"meta":{"name":"Race Store","website":"https://example.org","signingKeyFingerprint":"deadbeef","index_v2":"$canonicalIndexUrl"}}"""
+                                .toByteArray()
+                        ex.sendResponseHeaders(200, body.size.toLong())
+                        ex.responseBody.use { it.write(body) }
+                    }
+                    createContext("/v2/index.json") { ex ->
+                        val body =
+                            """{"name":"Race Store","signing_key":"deadbeef","contact":{"website":"https://example.org"}}"""
+                                .toByteArray()
+                        ex.sendResponseHeaders(200, body.size.toLong())
+                        ex.responseBody.use { it.write(body) }
+                    }
+                    start()
+                }
+            val originalEgress = ExtensionStoreService.egress
+            val port = httpServer.address.port
+            val submittedUrl = "http://127.0.0.1:$port/repo.json"
+            canonicalIndexUrl = "http://127.0.0.1:$port/v2/index.json"
+            createdUrls.addAll(listOf(submittedUrl, canonicalIndexUrl))
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                ExtensionStoreService.egress = ExtensionStoreEgress(requireHttps = false, isAllowedAddress = { true })
+                serverConfig.extensionStores.value = listOf(submittedUrl)
+
+                val syncFuture = executor.submit<Unit> { runBlocking { ExtensionStoreService.syncPrefsToDb() } }
+                assertTrue(enteredFetch.await(5, TimeUnit.SECONDS))
+
+                // User deletes the store while syncPrefsToDb's network fetch is in flight.
+                assertEquals(HttpStatus.OK, KomuRepoController.removeRepo(submittedUrl).status)
+                allowFetchReply.countDown()
+                syncFuture.get(10, TimeUnit.SECONDS)
+
+                val stored =
+                    transaction {
+                        ExtensionStoreTable.selectAll().map { it[ExtensionStoreTable.indexUrl] }
+                    }
+                assertFalse(submittedUrl in stored, "deleted store URL must not be resurrected in DB")
+                assertFalse(canonicalIndexUrl in stored, "resolved index_v2 must not be resurrected in DB")
+                assertFalse(canonicalIndexUrl in serverConfig.extensionStores.value, "deleted store must not return to prefs")
+            } finally {
+                ExtensionStoreService.egress = originalEgress
+                executor.shutdownNow()
+                httpServer.stop(0)
+            }
+        }
+    }
+
+    @Test
+    fun `failed published APK parse deletes temp artifact and leaves no leftover files`() {
+        runBlocking {
+            val httpServer =
+                HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0).apply {
+                    createContext("/corrupt.apk") { ex ->
+                        val body = "not-a-valid-apk-archive".toByteArray()
+                        ex.sendResponseHeaders(200, body.size.toLong())
+                        ex.responseBody.use { it.write(body) }
+                    }
+                    start()
+                }
+            val originalEgress = ExtensionStoreService.egress
+            val applicationDirs: ApplicationDirs by injectLazy()
+            val stagingDir = (Path(applicationDirs.tempRoot) / "extensions").toAbsolutePath().normalize()
+            val storeUrl = "http://127.0.0.1:${httpServer.address.port}/index.pb"
+            val pkgName = "eu.kanade.tachiyomi.extension.test.corruptapk"
+            createdUrls.add(storeUrl)
+            try {
+                ExtensionStoreService.egress = ExtensionStoreEgress(requireHttps = false, isAllowedAddress = { true })
+                ExtensionStoreService.upsert(fakeStore(storeUrl))
+                transaction {
+                    ExtensionTable.insert {
+                        it[ExtensionTable.pkgName] = pkgName
+                        it[name] = "Corrupt APK"
+                        it[versionName] = "1.6.1"
+                        it[versionCode] = 1
+                        it[extensionLib] = "1.6"
+                        it[lang] = "en"
+                        it[isInstalled] = false
+                        it[hasUpdate] = false
+                        it[storeIndexUrl] = storeUrl
+                        it[apkUrl] = "http://127.0.0.1:${httpServer.address.port}/corrupt.apk"
+                    }
+                }
+                val beforeFiles =
+                    if (Files.exists(stagingDir)) {
+                        Files.list(stagingDir).use { s -> s.map { it.fileName.toString() }.toList() }.toSet()
+                    } else {
+                        emptySet()
+                    }
+                assertFailsWith<Throwable> {
+                    Extension.installExtension(pkgName)
+                }
+                val afterFiles =
+                    if (Files.exists(stagingDir)) {
+                        Files.list(stagingDir).use { s -> s.map { it.fileName.toString() }.toList() }.toSet()
+                    } else {
+                        emptySet()
+                    }
+                assertEquals(beforeFiles, afterFiles, "corrupt APK parse failure must not leak temp files")
+            } finally {
+                ExtensionStoreService.egress = originalEgress
+                httpServer.stop(0)
+                transaction {
+                    ExtensionTable.deleteWhere { ExtensionTable.pkgName eq pkgName }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `DELETE completing during APK download prevents activation and deletes temp file`() {
+        runBlocking {
+            val storeUrl = "https://store-race.example.org/index.pb"
+            val pkgName = "eu.kanade.tachiyomi.extension.test.deletedmidinstall"
+            createdUrls.add(storeUrl)
+            assertEquals(HttpStatus.CREATED, KomuRepoController.addRepo(storeUrl, fetchStore = { fakeStore(it) }, onAdded = {}).status)
+
+            val tempArtifact = Files.createTempFile("mid-delete-", ".jar")
+            try {
+                val manifest =
+                    AndroidManifestParser.AndroidManifest(
+                        packageName = pkgName,
+                        versionCode = 1,
+                        versionName = "1.6.1",
+                        usesFeatures = listOf(AndroidManifestParser.UsesFeature(name = "tachiyomi.extension")),
+                        application =
+                            AndroidManifestParser.Application(
+                                label = "Tachiyomi: Race Ext",
+                                metaData =
+                                    listOf(
+                                        AndroidManifestParser.MetaData("tachiyomi.extension.class", ".RaceSource"),
+                                    ),
+                            ),
+                    )
+                assertFailsWith<IllegalStateException> {
+                    Extension.installExtension(
+                        forceReinstall = false,
+                        origin = Extension.InstallOrigin.PUBLISHED_STORE,
+                        requiredStoreIndexUrl = storeUrl,
+                    ) {
+                        // Store is deleted while the artifact fetch is in progress.
+                        assertEquals(HttpStatus.OK, KomuRepoController.removeRepo(storeUrl).status)
+                        Extension.ExtensionPackage.Jar(tempArtifact, manifest)
+                    }
+                }
+                assertFalse(Files.exists(tempArtifact), "temp artifact must be deleted when activation is aborted")
+                val rowExists =
+                    transaction {
+                        ExtensionTable.selectAll().where { ExtensionTable.pkgName eq pkgName }.any()
+                    }
+                assertFalse(rowExists, "aborted published install must never create an ExtensionTable row")
+            } finally {
+                Files.deleteIfExists(tempArtifact)
+                transaction {
+                    ExtensionTable.deleteWhere { ExtensionTable.pkgName eq pkgName }
+                }
+            }
         }
     }
 }

@@ -76,7 +76,9 @@ object KomuRepoController {
             runCatching {
                 runBlocking { fetchStore(validatedUrl) }
             }.getOrElse { error ->
-                logger.warn(error) { "Failed to validate extension store '$validatedUrl'" }
+                logger.warn(error) {
+                    "Failed to validate extension store (host=${ExtensionStoreEgress.sanitizedHostForLog(validatedUrl)})"
+                }
                 return AddRepoOutcome(HttpStatus.BAD_GATEWAY, error = "extension store unavailable")
             }
 
@@ -87,7 +89,7 @@ object KomuRepoController {
         ExtensionStoreService.syncDbToPrefs()
         onAdded()
 
-        logger.info { "Added extension store: ${store.indexUrl}" }
+        logger.info { "Added extension store (host=${ExtensionStoreEgress.sanitizedHostForLog(store.indexUrl)})" }
         return AddRepoOutcome(HttpStatus.CREATED, stores = serverConfig.extensionStores.value)
     }
 
@@ -99,8 +101,7 @@ object KomuRepoController {
             return AddRepoOutcome(HttpStatus.BAD_REQUEST, error = "url required")
         }
         // Local removal and preference sync only; never block DELETE on remote store refreshes.
-        ExtensionStoreService.removeMatching(requestedUrl)
-        ExtensionStoreService.syncDbToPrefs()
+        ExtensionStoreService.removeMatchingAndSyncPrefs(requestedUrl)
         onRemoved()
 
         logger.info { "Removed extension store (host=${ExtensionStoreEgress.sanitizedHostForLog(requestedUrl)})" }

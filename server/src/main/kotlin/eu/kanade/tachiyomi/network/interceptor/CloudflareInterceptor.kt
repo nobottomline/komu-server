@@ -38,8 +38,12 @@ import kotlin.time.toJavaDuration
 
 class CloudflareInterceptor(
     private val setUserAgent: (String) -> Unit,
+    private val allowResponseFallback: Boolean = true,
 ) : Interceptor {
     private val logger = KotlinLogging.logger {}
+
+    internal fun copyWithoutResponseFallback(): CloudflareInterceptor =
+        CloudflareInterceptor(setUserAgent = setUserAgent, allowResponseFallback = false)
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val originalRequest = chain.request()
@@ -59,7 +63,7 @@ class CloudflareInterceptor(
 
         logger.debug { "Cloudflare anti-bot is on, CloudflareInterceptor is kicking in..." }
 
-        val flareResponseFallback = serverConfig.flareSolverrAsResponseFallback.value
+        val flareResponseFallback = allowResponseFallback && serverConfig.flareSolverrAsResponseFallback.value
 
         return try {
             originalResponse.close()

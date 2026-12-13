@@ -77,10 +77,8 @@ class ExtensionStoreMutation {
                 }
 
             store?.let {
-                ExtensionStoreService.remove(indexUrl)
-            }
-
-            ExtensionStoreService.syncDbToPrefs()
+                ExtensionStoreService.removeAndSyncPrefs(indexUrl)
+            } ?: ExtensionStoreService.syncDbToPrefs()
 
             RemoveExtensionStorePayload(
                 clientMutationId = clientMutationId,

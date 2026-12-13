@@ -8,6 +8,8 @@ package suwayomi.tachidesk.manga.impl.extension
 
 import app.komu.covers.CoverEgress
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
+import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.CacheControl
 import okhttp3.Call
@@ -28,6 +30,7 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
 import java.net.SocketAddress
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -207,7 +210,16 @@ class ExtensionStoreEgress(
                     }
                 }
                 normalizedDest.createParentDirectories()
-                Files.move(stagingFile, normalizedDest, StandardCopyOption.REPLACE_EXISTING)
+                try {
+                    Files.move(
+                        stagingFile,
+                        normalizedDest,
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(stagingFile, normalizedDest, StandardCopyOption.REPLACE_EXISTING)
+                }
             } catch (e: Throwable) {
                 runCatching { stagingFile.deleteIfExists() }
                 throw e
@@ -248,7 +260,10 @@ class ExtensionStoreEgress(
             val guard = Guard(referenceClient.dns)
             val socketFactory = DirectGuardedSocketFactory(guard)
             // Build a dedicated clean client rather than deriving from referenceClient:
-            // never inherit CloudflareInterceptor/FlareSolverr or system SOCKS proxies.
+            // never inherit arbitrary caller interceptors or system SOCKS proxies, while
+            // preserving cookie storage, User-Agent, and cookie-only Cloudflare clearance
+            // (response-body fallback stays disabled so payload bytes always traverse the
+            // guarded direct socket).
             val connectTimeoutMs =
                 referenceClient.connectTimeoutMillis
                     .toLong()
@@ -264,9 +279,10 @@ class ExtensionStoreEgress(
                     .toLong()
                     .coerceAtLeast(30_000L)
                     .coerceAtMost(remainingMs)
-            val guardedClient =
+            val guardedClientBuilder =
                 OkHttpClient
                     .Builder()
+                    .cookieJar(referenceClient.cookieJar)
                     .callTimeout(remainingMs, TimeUnit.MILLISECONDS)
                     .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
                     .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
@@ -277,7 +293,15 @@ class ExtensionStoreEgress(
                     .socketFactory(socketFactory)
                     .dns(guard)
                     .addNetworkInterceptor(guard)
-                    .build()
+            referenceClient.interceptors
+                .filterIsInstance<UserAgentInterceptor>()
+                .firstOrNull()
+                ?.let(guardedClientBuilder::addInterceptor)
+            referenceClient.interceptors
+                .filterIsInstance<CloudflareInterceptor>()
+                .firstOrNull()
+                ?.let { guardedClientBuilder.addInterceptor(it.copyWithoutResponseFallback()) }
+            val guardedClient = guardedClientBuilder.build()
 
             val request: Request = GET(current, cache = CacheControl.FORCE_NETWORK)
             val response =
@@ -508,14 +532,38 @@ class ExtensionStoreEgress(
         }
 
         /**
+         * Returns the base URL of a legacy `/repo.json` store descriptor by removing
+         * the trailing `repo.json` path segment case-insensitively (e.g. `REPO.JSON`).
+         */
+        fun legacyStoreBaseUrl(rawUrl: String): String {
+            val parsed = rawUrl.toHttpUrlOrNull()
+            if (parsed != null) {
+                val segments = parsed.pathSegments
+                if (segments.isNotEmpty() && segments.last().equals("repo.json", ignoreCase = true)) {
+                    return parsed
+                        .newBuilder()
+                        .removePathSegment(segments.lastIndex)
+                        .build()
+                        .toString()
+                        .trimEnd('/')
+                }
+            }
+            return if (rawUrl.endsWith("/repo.json", ignoreCase = true)) {
+                rawUrl.dropLast("/repo.json".length)
+            } else {
+                rawUrl.trimEnd('/')
+            }
+        }
+
+        /**
          * Replaces the final path segment of a legacy `/repo.json` URL with
          * `index.min.json` using structured [HttpUrl] segments.
          */
         fun siblingLegacyIndexUrl(rawUrl: String): String {
-            val parsed = rawUrl.toHttpUrlOrNull() ?: return rawUrl.removeSuffix("/repo.json") + "/index.min.json"
+            val parsed = rawUrl.toHttpUrlOrNull() ?: return legacyStoreBaseUrl(rawUrl) + "/index.min.json"
             val segments = parsed.pathSegments
             if (segments.isEmpty() || !segments.last().equals("repo.json", ignoreCase = true)) {
-                return rawUrl.removeSuffix("/repo.json") + "/index.min.json"
+                return legacyStoreBaseUrl(rawUrl) + "/index.min.json"
             }
             return parsed
                 .newBuilder()
