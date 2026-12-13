@@ -7,14 +7,13 @@ package suwayomi.tachidesk.manga.impl.extension
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.NetworkHelper
-import eu.kanade.tachiyomi.network.awaitSuccess
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.decodeFromByteArray
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.okio.decodeFromBufferedSource
 import kotlinx.serialization.protobuf.ProtoBuf
+import okio.Buffer
 import okio.BufferedSource
 import okio.buffer
 import okio.gzip
@@ -45,21 +44,36 @@ object ExtensionStoreService {
     val protoBuf: ProtoBuf by injectLazy()
     val json: Json by injectLazy()
 
-    suspend fun fetch(indexUrl: String): ExtensionStore {
-        var updatedIndexUrl: String = indexUrl
+    @Volatile
+    internal var egress: ExtensionStoreEgress = ExtensionStoreEgress.default()
+
+    suspend fun fetch(indexUrl: String): ExtensionStore = fetchInternal(indexUrl, depth = 0, visited = emptySet())
+
+    private suspend fun fetchInternal(
+        indexUrl: String,
+        depth: Int,
+        visited: Set<String>,
+    ): ExtensionStore {
+        if (depth > ExtensionStoreEgress.MAXIMUM_INDEX_V2_DEPTH) {
+            throw ExtensionStoreEgressRefused("Exceeded maximum index_v2 redirect depth")
+        }
+        val normalizedInput = indexUrl.trim()
+        if (normalizedInput in visited) {
+            throw ExtensionStoreEgressRefused("Cycle detected while following index_v2")
+        }
+        var updatedIndexUrl: String = normalizedInput
+        val nextVisited = visited + normalizedInput
         return try {
-            val response = network.client.newCall(GET(updatedIndexUrl)).awaitSuccess()
-            response.body.source().decompressIfGzipped().use { source ->
+            val payload = egress.getBytes(network.client, updatedIndexUrl)
+            Buffer().write(payload).decompressBounded(ExtensionStoreEgress.MAXIMUM_BYTES).use { source ->
                 val networkStore =
                     when (source.peek().readByte()) {
                         // "[..."
                         0x5B.toByte() -> {
                             run {
-                                if (!indexUrl.endsWith("/index.min.json")) {
-                                    throw IllegalArgumentException("Provided legacy store url is not valid")
-                                }
-                                updatedIndexUrl = indexUrl.replace("/index.min.json", "/repo.json")
-                                network.client.newCall(GET(updatedIndexUrl)).awaitSuccess().body.source().use {
+                                updatedIndexUrl = ExtensionStoreEgress.siblingRepoJsonUrl(normalizedInput)
+                                val repoBytes = egress.getBytes(network.client, updatedIndexUrl)
+                                Buffer().write(repoBytes).use {
                                     json.decodeFromBufferedSource<NetworkLegacyExtensionRepo>(it)
                                 }
                             }
@@ -80,7 +94,7 @@ object ExtensionStoreService {
                     }
 
                 if (networkStore is NetworkLegacyExtensionRepo && networkStore.indexV2 != null) {
-                    return fetch(networkStore.indexV2)
+                    return fetchInternal(networkStore.indexV2, depth + 1, nextVisited)
                 }
 
                 networkStore.toExtensionStore(updatedIndexUrl)
@@ -91,6 +105,58 @@ object ExtensionStoreService {
             throw e
         }
     }
+
+    /** Returns true if any registered store matches [url] directly or by local canonical GitHub alias. */
+    fun hasMatchingStore(url: String): Boolean =
+        ExtensionStoreArtifactLedger.withMutationLock {
+            val targetKey = ExtensionStoreEgress.canonicalKey(url)
+            val dbMatch =
+                transaction {
+                    ExtensionStoreTable
+                        .selectAll()
+                        .any { row ->
+                            val existingUrl = row[ExtensionStoreTable.indexUrl]
+                            existingUrl == url || ExtensionStoreEgress.canonicalKey(existingUrl) == targetKey
+                        }
+                }
+            dbMatch ||
+                serverConfig.extensionStores.value.any { existingUrl ->
+                    existingUrl == url || ExtensionStoreEgress.canonicalKey(existingUrl) == targetKey
+                }
+        }
+
+    /**
+     * Atomically registers [store] only if no existing registration matches its
+     * `indexUrl` or local canonical key. Never overwrites an existing store's
+     * signing key or metadata.
+     */
+    fun addIfAbsent(store: ExtensionStore): Boolean =
+        ExtensionStoreArtifactLedger.withMutationLock {
+            transaction {
+                val targetKey = ExtensionStoreEgress.canonicalKey(store.indexUrl)
+                val collision =
+                    ExtensionStoreTable
+                        .selectAll()
+                        .any { row ->
+                            val existingUrl = row[ExtensionStoreTable.indexUrl]
+                            existingUrl == store.indexUrl || ExtensionStoreEgress.canonicalKey(existingUrl) == targetKey
+                        }
+                if (collision) {
+                    return@transaction false
+                }
+                ExtensionStoreTable.insert {
+                    it[name] = store.name
+                    it[badgeLabel] = store.badgeLabel
+                    it[signingKey] = store.signingKey
+                    it[contactWebsite] = store.contact.website
+                    it[contactDiscord] = store.contact.discord
+                    it[indexUrl] = store.indexUrl
+                    it[isLegacy] = store.isLegacy
+                    it[extensionListUrl] = store.extensionListUrl
+                }
+                true
+            }
+        }
 
     fun upsert(store: ExtensionStore): Unit =
         ExtensionStoreArtifactLedger.withMutationLock {
@@ -133,6 +199,30 @@ object ExtensionStoreService {
             }
         }
 
+    /**
+     * Removes any store matching [url] directly or by local canonical GitHub alias
+     * without making remote network requests. Installed extensions remain intact.
+     */
+    fun removeMatching(url: String): Int =
+        ExtensionStoreArtifactLedger.withMutationLock {
+            val trimmed = url.trim()
+            val targetKey = ExtensionStoreEgress.canonicalKey(trimmed)
+            transaction {
+                val matchingIds =
+                    ExtensionStoreTable
+                        .selectAll()
+                        .filter { row ->
+                            val existingUrl = row[ExtensionStoreTable.indexUrl]
+                            existingUrl == trimmed || ExtensionStoreEgress.canonicalKey(existingUrl) == targetKey
+                        }.map { it[ExtensionStoreTable.id] }
+                if (matchingIds.isEmpty()) {
+                    0
+                } else {
+                    ExtensionStoreTable.deleteWhere { ExtensionStoreTable.id inList matchingIds }
+                }
+            }
+        }
+
     /** A network response may update only the exact store registration that requested it. */
     internal fun refreshExistingStore(
         previous: ResultRow,
@@ -140,14 +230,30 @@ object ExtensionStoreService {
     ): Boolean =
         ExtensionStoreArtifactLedger.withMutationLock {
             transaction {
+                val previousId = previous[ExtensionStoreTable.id]
                 val current =
                     ExtensionStoreTable
                         .selectAll()
-                        .where { ExtensionStoreTable.id eq previous[ExtensionStoreTable.id] }
+                        .where { ExtensionStoreTable.id eq previousId }
                         .singleOrNull() ?: return@transaction false
                 if (ExtensionStoreTable.columns.any { current[it] != previous[it] }) return@transaction false
                 if (store.indexUrl != previous[ExtensionStoreTable.indexUrl]) {
-                    ExtensionStoreTable.deleteWhere { ExtensionStoreTable.id eq previous[ExtensionStoreTable.id] }
+                    val targetKey = ExtensionStoreEgress.canonicalKey(store.indexUrl)
+                    val collidesWithOther =
+                        ExtensionStoreTable
+                            .selectAll()
+                            .any { row ->
+                                row[ExtensionStoreTable.id] != previousId &&
+                                    (
+                                        row[ExtensionStoreTable.indexUrl] == store.indexUrl ||
+                                            ExtensionStoreEgress.canonicalKey(row[ExtensionStoreTable.indexUrl]) == targetKey
+                                    )
+                            }
+                    if (collidesWithOther) {
+                        logger.warn { "Skipping store refresh redirect to '${store.indexUrl}' because another registration owns it" }
+                        return@transaction false
+                    }
+                    ExtensionStoreTable.deleteWhere { ExtensionStoreTable.id eq previousId }
                 }
                 upsert(store)
                 true
@@ -246,8 +352,8 @@ object ExtensionStoreService {
     suspend fun getExtensions(store: ExtensionStore): List<ExtensionInfo> {
         val extensions =
             if (store.extensionListUrl != null) {
-                val response = network.client.newCall(GET(store.extensionListUrl)).awaitSuccess()
-                response.body.source().decompressIfGzipped().use { source ->
+                val payload = egress.getBytes(network.client, store.extensionListUrl)
+                Buffer().write(payload).decompressBounded(ExtensionStoreEgress.MAXIMUM_BYTES).use { source ->
                     when (source.peek().readByte()) {
                         // "{..."
                         0x7B.toByte() -> {
@@ -262,8 +368,8 @@ object ExtensionStoreService {
                     }.toExtensionInfos(store)
                 }
             } else if (!store.isLegacy) {
-                val response = network.client.newCall(GET(store.indexUrl)).awaitSuccess()
-                response.body.source().decompressIfGzipped().use { source ->
+                val payload = egress.getBytes(network.client, store.indexUrl)
+                Buffer().write(payload).decompressBounded(ExtensionStoreEgress.MAXIMUM_BYTES).use { source ->
                     when (source.peek().readByte()) {
                         // "{..."
                         0x7B.toByte() -> json.decodeFromBufferedSource<NetworkExtensionStore>(source)
@@ -274,8 +380,9 @@ object ExtensionStoreService {
                 }
             } else {
                 val storeBaseUrl = store.indexUrl.removeSuffix("/repo.json")
-                val response = network.client.newCall(GET("$storeBaseUrl/index.min.json")).awaitSuccess()
-                response.body.source().use { source ->
+                val legacyIndexUrl = ExtensionStoreEgress.siblingLegacyIndexUrl(store.indexUrl)
+                val payload = egress.getBytes(network.client, legacyIndexUrl)
+                Buffer().write(payload).use { source ->
                     json
                         .decodeFromBufferedSource<List<NetworkLegacyExtension>>(source)
                         .map { it.toExtensionInfo(store, storeBaseUrl) }
@@ -284,7 +391,7 @@ object ExtensionStoreService {
         return extensions
     }
 
-    private fun BufferedSource.decompressIfGzipped(): BufferedSource {
+    private fun BufferedSource.decompressBounded(maxBytes: Int): BufferedSource {
         val isGzip =
             peek().use { peeked ->
                 try {
@@ -293,7 +400,21 @@ object ExtensionStoreService {
                     false
                 }
             }
-
-        return if (isGzip) gzip().buffer() else this
+        if (!isGzip) return this
+        return gzip().buffer().use { gunzipped ->
+            val out = Buffer()
+            var total = 0L
+            val chunk = ByteArray(8192)
+            while (true) {
+                val read = gunzipped.read(chunk)
+                if (read < 0) break
+                total += read
+                if (total > maxBytes) {
+                    throw ExtensionStoreEgressRefused("Decompressed store payload exceeds size limit")
+                }
+                out.write(chunk, 0, read)
+            }
+            out
+        }
     }
 }

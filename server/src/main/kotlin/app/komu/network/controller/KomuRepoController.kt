@@ -16,19 +16,23 @@ import io.javalin.http.HttpStatus
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import suwayomi.tachidesk.manga.impl.extension.ExtensionStoreEgress
+import suwayomi.tachidesk.manga.impl.extension.ExtensionStoreEgressRefused
 import suwayomi.tachidesk.manga.impl.extension.ExtensionStoreService
 import suwayomi.tachidesk.manga.impl.extension.ExtensionsList
-import suwayomi.tachidesk.manga.impl.extension.repoMatchRegex
+import suwayomi.tachidesk.manga.model.dataclass.ExtensionStore
 import suwayomi.tachidesk.server.serverConfig
 
 /**
  * Compatibility REST adapter for Komu's iOS client.
  *
  * Suwayomi's current extension-store domain is intentionally authoritative:
- * POST fetches and validates store metadata before committing it, DELETE
- * updates the store table, and both operations synchronize preferences through
- * [ExtensionStoreService]. The endpoint shape stays compatible with the
- * existing app without reviving the retired repository implementation.
+ * POST validates the submitted HTTPS store URL, fetches and validates store
+ * metadata under [ExtensionStoreEgress], and commits it atomically with
+ * insert-only semantics so concurrent requests cannot overwrite an existing
+ * registration's signing key. DELETE removes the store locally (including known
+ * GitHub raw aliases) and synchronizes preferences through
+ * [ExtensionStoreService].
  */
 object KomuRepoController {
     private val logger = KotlinLogging.logger {}
@@ -39,6 +43,67 @@ object KomuRepoController {
         val url: String,
     )
 
+    internal data class AddRepoOutcome(
+        val status: HttpStatus,
+        val error: String? = null,
+        val stores: List<String>? = null,
+    )
+
+    internal fun addRepo(
+        requestedUrl: String?,
+        egress: ExtensionStoreEgress = ExtensionStoreService.egress,
+        fetchStore: suspend (String) -> ExtensionStore = ExtensionStoreService::fetch,
+        onAdded: () -> Unit = { refreshExtensions("post-add") },
+    ): AddRepoOutcome {
+        if (requestedUrl.isNullOrBlank()) {
+            return AddRepoOutcome(HttpStatus.BAD_REQUEST, error = "url required")
+        }
+        val validatedUrl =
+            try {
+                egress.validateSubmittedStoreUrl(requestedUrl).toString()
+            } catch (error: ExtensionStoreEgressRefused) {
+                logger.warn { "Rejected extension store URL '$requestedUrl': ${error.message}" }
+                return AddRepoOutcome(HttpStatus.BAD_REQUEST, error = "invalid extension store URL")
+            }
+
+        if (ExtensionStoreService.hasMatchingStore(validatedUrl)) {
+            return AddRepoOutcome(HttpStatus.CONFLICT, error = "repo already added")
+        }
+
+        val store =
+            runCatching {
+                runBlocking { fetchStore(validatedUrl) }
+            }.getOrElse { error ->
+                logger.warn(error) { "Failed to validate extension store '$validatedUrl'" }
+                return AddRepoOutcome(HttpStatus.BAD_GATEWAY, error = "extension store unavailable")
+            }
+
+        if (!ExtensionStoreService.addIfAbsent(store)) {
+            return AddRepoOutcome(HttpStatus.CONFLICT, error = "repo already added")
+        }
+
+        ExtensionStoreService.syncDbToPrefs()
+        onAdded()
+
+        logger.info { "Added extension store: ${store.indexUrl}" }
+        return AddRepoOutcome(HttpStatus.CREATED, stores = serverConfig.extensionStores.value)
+    }
+
+    internal fun removeRepo(
+        requestedUrl: String?,
+        onRemoved: () -> Unit = { refreshExtensions("post-remove") },
+    ): AddRepoOutcome {
+        if (requestedUrl.isNullOrBlank()) {
+            return AddRepoOutcome(HttpStatus.BAD_REQUEST, error = "url required")
+        }
+        ExtensionStoreService.removeMatching(requestedUrl)
+        ExtensionStoreService.syncDbToPrefs()
+        onRemoved()
+
+        logger.info { "Removed extension store: $requestedUrl" }
+        return AddRepoOutcome(HttpStatus.OK, stores = serverConfig.extensionStores.value)
+    }
+
     fun register() {
         path("komu/repos") {
             get { context ->
@@ -46,52 +111,14 @@ object KomuRepoController {
             }
 
             post { context ->
-                val requestedUrl = context.repoUrlFromBody()
-                if (requestedUrl == null) {
-                    context.badRequest("url required")
-                    return@post
-                }
-                if (!requestedUrl.matches(repoMatchRegex)) {
-                    context.badRequest("invalid github repo URL")
-                    return@post
-                }
-                if (requestedUrl in serverConfig.extensionStores.value) {
-                    context.status(HttpStatus.CONFLICT).json(mapOf("error" to "repo already added"))
-                    return@post
-                }
-
-                val store =
-                    runCatching {
-                        runBlocking { ExtensionStoreService.fetch(requestedUrl) }
-                    }.getOrElse { error ->
-                        logger.warn(error) { "Failed to validate extension store '$requestedUrl'" }
-                        context
-                            .status(HttpStatus.BAD_GATEWAY)
-                            .json(mapOf("error" to "extension store unavailable"))
-                        return@post
-                    }
-
-                ExtensionStoreService.upsert(store)
-                ExtensionStoreService.syncDbToPrefs()
-                refreshExtensions("post-add")
-
-                logger.info { "Added extension store: ${store.indexUrl}" }
-                context.status(HttpStatus.CREATED).json(serverConfig.extensionStores.value)
+                val outcome = addRepo(context.repoUrlFromBody())
+                context.writeOutcome(outcome)
             }
 
             delete { context ->
                 val requestedUrl = context.repoUrlFromBody() ?: context.queryParam("url")?.trim()
-                if (requestedUrl.isNullOrBlank()) {
-                    context.badRequest("url required")
-                    return@delete
-                }
-
-                ExtensionStoreService.remove(requestedUrl)
-                ExtensionStoreService.syncDbToPrefs()
-                refreshExtensions("post-remove")
-
-                logger.info { "Removed extension store: $requestedUrl" }
-                context.json(serverConfig.extensionStores.value)
+                val outcome = removeRepo(requestedUrl)
+                context.writeOutcome(outcome)
             }
 
             path("refresh") {
@@ -103,14 +130,18 @@ object KomuRepoController {
         }
     }
 
+    private fun Context.writeOutcome(outcome: AddRepoOutcome) {
+        if (outcome.error != null) {
+            status(outcome.status).json(mapOf("error" to outcome.error))
+        } else {
+            status(outcome.status).json(outcome.stores ?: serverConfig.extensionStores.value)
+        }
+    }
+
     private fun Context.repoUrlFromBody(): String? =
         runCatching { json.decodeFromString<RepoBody>(body()).url.trim() }
             .getOrNull()
             ?.takeIf(String::isNotBlank)
-
-    private fun Context.badRequest(message: String) {
-        status(HttpStatus.BAD_REQUEST).json(mapOf("error" to message))
-    }
 
     private fun refreshExtensions(reason: String) {
         runCatching { runBlocking { ExtensionsList.fetchExtensions() } }

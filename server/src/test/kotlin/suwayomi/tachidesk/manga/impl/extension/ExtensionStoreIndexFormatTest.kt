@@ -7,6 +7,7 @@ import kotlinx.serialization.encodeToByteArray
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.protobuf.ProtoBuf
 import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import suwayomi.tachidesk.manga.impl.extension.github.NetworkExtensionStore
@@ -75,8 +76,19 @@ class ExtensionStoreIndexFormatTest : ApplicationTest() {
 
     private fun decodedIndex(): NetworkExtensionStore = json.decodeFromString(indexJson.decodeToString())
 
+    private lateinit var previousEgress: ExtensionStoreEgress
+
+    @BeforeAll
+    fun allowLoopbackFixture() {
+        previousEgress = ExtensionStoreService.egress
+        ExtensionStoreService.egress = ExtensionStoreEgress(requireHttps = false, isAllowedAddress = { true })
+    }
+
     @AfterAll
-    fun stopFixture() = fixture.stop(0)
+    fun stopFixture() {
+        ExtensionStoreService.egress = previousEgress
+        fixture.stop(0)
+    }
 
     @Test
     fun `v2 json index decodes as the current catalogue, not as a legacy descriptor`() {

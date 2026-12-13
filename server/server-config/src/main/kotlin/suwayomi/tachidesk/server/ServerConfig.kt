@@ -290,16 +290,15 @@ class ServerConfig(
                 migrateConfigValue = {
                     @Suppress("UNCHECKED_CAST")
                     (it.unwrapped() as? List<String>)
-                        ?.map {
-                            if (it.contains("github.com")) {
-                                it.replace(repoMatchRegex) {
-                                    "https://raw.githubusercontent.com/${it.groupValues[2]}/${it.groupValues[3]}/" +
-                                        (it.groupValues.getOrNull(4)?.ifBlank { null } ?: "repo") +
-                                        "/" +
-                                        (it.groupValues.getOrNull(5)?.ifBlank { null } ?: "index.min.json")
-                                }
+                        ?.map { repoUrl ->
+                            val match = repoMatchRegex.matchEntire(repoUrl)
+                            if (match != null && repoUrl.contains("github.com")) {
+                                "https://raw.githubusercontent.com/${match.groupValues[2]}/${match.groupValues[3]}/" +
+                                    (match.groupValues.getOrNull(4)?.ifBlank { null } ?: "repo") +
+                                    "/" +
+                                    (match.groupValues.getOrNull(5)?.ifBlank { null } ?: "index.min.json")
                             } else {
-                                it
+                                repoUrl
                             }
                         }
                 },
