@@ -229,20 +229,21 @@ object BackupMangaHandler {
         flags: BackupFlags,
         syncMode: SyncRestoreMode,
     ) {
-        val dbManga =
+        val (mangaId, keepLocalManga) =
             transaction {
-                MangaTable
-                    .selectAll()
-                    .where { (MangaTable.url eq manga.url) and (MangaTable.sourceReference eq manga.source) }
-                    .firstOrNull()
-            }
-        val restoreMode = if (dbManga != null) RestoreMode.EXISTING else RestoreMode.NEW
-        // a newer local copy wins the next upload; categories and tracking are part of the manga's version
-        val keepLocalManga =
-            syncMode == SyncRestoreMode.ADOPT && dbManga != null && manga.version < dbManga[MangaTable.version]
+                val dbManga =
+                    MangaTable
+                        .selectAll()
+                        .where { (MangaTable.url eq manga.url) and (MangaTable.sourceReference eq manga.source) }
+                        .firstOrNull()
+                val restoreMode = if (dbManga != null) RestoreMode.EXISTING else RestoreMode.NEW
+                // a newer local copy wins the next upload; categories and tracking are part of the manga's version
+                val keepLocalManga =
+                    syncMode == SyncRestoreMode.ADOPT && dbManga != null && manga.version < dbManga[MangaTable.version]
+                val coverChanged =
+                    dbManga == null ||
+                        (!keepLocalManga && manga.thumbnailUrl != null && manga.thumbnailUrl != dbManga[MangaTable.thumbnail_url])
 
-        val mangaId =
-            transaction {
                 val mangaId =
                     if (dbManga == null) {
                         // insert manga to database
@@ -257,6 +258,7 @@ object BackupMangaHandler {
                                 it[genre] = manga.genre.joinToString()
                                 it[status] = manga.status
                                 it[thumbnail_url] = manga.thumbnailUrl
+                                it[MangaTable.thumbnailUrlLastFetched] = Clock.System.now().epochSeconds
                                 it[updateStrategy] = manga.updateStrategy.name
 
                                 it[sourceReference] = manga.source
@@ -289,6 +291,9 @@ object BackupMangaHandler {
                             it[genre] = manga.genre.ifEmpty { null }?.joinToString() ?: dbManga[genre]
                             it[status] = manga.status
                             it[thumbnail_url] = manga.thumbnailUrl ?: dbManga[thumbnail_url]
+                            if (coverChanged) {
+                                it[MangaTable.thumbnailUrlLastFetched] = Clock.System.now().epochSeconds
+                            }
                             it[updateStrategy] = manga.updateStrategy.name
 
                             it[initialized] = dbManga[initialized] || manga.description != null
@@ -317,8 +322,10 @@ object BackupMangaHandler {
                         dbMangaId
                     }
 
-                // delete thumbnail in case cached data still exists
-                clearThumbnail(mangaId)
+                // delete thumbnail only when the manga is new (id reuse) or its cover url changed
+                if (coverChanged) {
+                    clearThumbnail(mangaId)
+                }
 
                 if (flags.includeClientData && manga.meta.isNotEmpty()) {
                     modifyMangasMetas(mapOf(mangaId to manga.meta))
@@ -334,7 +341,7 @@ object BackupMangaHandler {
                     restoreMangaCategoryData(mangaId, categoryIds, syncMode)
                 }
 
-                mangaId
+                mangaId to keepLocalManga
             }
 
         if (flags.includeTracking && !keepLocalManga) {

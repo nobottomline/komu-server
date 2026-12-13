@@ -64,3 +64,9 @@ ledgers through 71. It preserves installed/custom extension and source records,
 library/category state, chapter read/bookmark/page/memo values, and the old
 ledger; checks deduplication and one-time timestamp repair; and replays partial
 DDL at each new schema boundary before its ledger entry exists.
+
+## December 2026 reconciliation (`d5215280..4081b05f`, `v2.4.2372`/`v2.4.2373`)
+
+No schema change; the migration ledger remains immutable at version **71**.
+Backport decisions and dependency updates are recorded in
+`docs/komu-upstream-2026-12-backports.md`.

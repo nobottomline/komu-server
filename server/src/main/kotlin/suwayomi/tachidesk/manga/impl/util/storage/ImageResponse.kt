@@ -18,14 +18,21 @@ import java.io.InputStream
 object ImageResponse {
     private fun pathToInputStream(path: String): InputStream = FileInputStream(path).buffered()
 
+    private val knownExtensions = ImageUtil.ImageType.entries.map { it.extension } + listOf("jpeg", "tmp")
+
     /** find file with name when file extension is not known */
     fun findFileNameStartingWith(
         directoryPath: String,
         fileName: String,
     ): String? {
+        // avoids listing the whole directory when possible
+        knownExtensions.firstOrNull { File(directoryPath, "$fileName.$it").isFile }?.let {
+            return "$directoryPath/$fileName.$it"
+        }
+
         val target = "$fileName."
         File(directoryPath).listFiles().orEmpty().forEach { file ->
-            if (file.name.startsWith(target)) {
+            if (file.isFile && file.name.startsWith(target)) {
                 return "$directoryPath/${file.name}"
             }
         }
@@ -121,9 +128,12 @@ object ImageResponse {
         saveDir: String,
         fileName: String,
     ) {
-        val cachedFile = findFileNameStartingWith(saveDir, fileName)
-        cachedFile?.also {
-            File(it).delete()
+        // Delete all matching cached files (including leftover .tmp or older extensions)
+        val target = "$fileName."
+        File(saveDir).listFiles().orEmpty().forEach { file ->
+            if (file.isFile && file.name.startsWith(target)) {
+                file.delete()
+            }
         }
     }
 
