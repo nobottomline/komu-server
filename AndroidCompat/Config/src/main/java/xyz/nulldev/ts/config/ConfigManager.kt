@@ -25,9 +25,13 @@ import java.io.File
  * Manages app config.
  */
 open class ConfigManager(
-    // Komu: injectable for tests; the server's is `<rootDir>/server.conf`.
-    private val userConfigFile: File = File(ApplicationRootDir, "server.conf"),
+    // Komu: injectable for tests; the server's resolves `<rootDir>/server.conf` dynamically
+    // so tests that set `rootDir` in `ApplicationTest.beforeAll()` never write to the host's
+    // default user-data directory.
+    private val userConfigFileOverride: File? = null,
 ) {
+    private val userConfigFile: File
+        get() = userConfigFileOverride ?: File(ApplicationRootDir, "server.conf")
     val logger = KotlinLogging.logger {}
     private val generatedModules = mutableMapOf<Class<out ConfigModule>, ConfigModule>()
     private var internalConfig = loadConfigs()

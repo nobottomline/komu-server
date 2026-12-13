@@ -12,9 +12,13 @@ import ca.gosyer.appdirs.AppDirs
 const val CONFIG_PREFIX = "suwayomi.tachidesk.config"
 
 val ApplicationRootDir: String
-    get(): String {
-        return System.getProperty(
-            "$CONFIG_PREFIX.server.rootDir",
-            AppDirs { appName = "Tachidesk" }.getUserDataDir(),
+    get(): String =
+        resolveApplicationRootDir(
+            configuredRootDir = System.getProperty("$CONFIG_PREFIX.server.rootDir"),
+            fallback = { AppDirs { appName = "Tachidesk" }.getUserDataDir() },
         )
-    }
+
+fun resolveApplicationRootDir(
+    configuredRootDir: String?,
+    fallback: () -> String,
+): String = configuredRootDir ?: fallback()

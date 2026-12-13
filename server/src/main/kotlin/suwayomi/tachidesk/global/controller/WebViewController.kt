@@ -14,6 +14,7 @@ import io.javalin.websocket.WsConfig
 import suwayomi.tachidesk.global.impl.WebView
 import suwayomi.tachidesk.graphql.types.AuthMode
 import suwayomi.tachidesk.i18n.LocalizationHelper
+import suwayomi.tachidesk.server.EmbeddedRuntimePlatform
 import suwayomi.tachidesk.server.JavalinSetup.Attribute
 import suwayomi.tachidesk.server.JavalinSetup.getAttribute
 import suwayomi.tachidesk.server.serverConfig
@@ -37,6 +38,10 @@ object WebViewController {
                 }
             },
             behaviorOf = { ctx, lang ->
+                if (!EmbeddedRuntimePlatform.supportsCEF()) {
+                    ctx.status(HttpStatus.SERVICE_UNAVAILABLE).result("WebView is not available on this server build")
+                    return@handler
+                }
                 // intentionally not user-protected, this pages handles login by itself in UI_LOGIN mode
                 // for SIMPLE_LOGIN, we need to manually redirect to make this work
                 // for BASIC_AUTH, JavalinSetup already handles this
@@ -67,12 +72,23 @@ object WebViewController {
     fun webviewWS(ws: WsConfig) {
         ws.onConnect { ctx ->
             ctx.getAttribute(Attribute.TachideskUser).requireUser()
+            if (!EmbeddedRuntimePlatform.supportsCEF()) {
+                ctx.closeSession(1011, "WebView is not available on this server build")
+                return@onConnect
+            }
             WebView.addClient(ctx)
         }
         ws.onMessage { ctx ->
+            if (!EmbeddedRuntimePlatform.supportsCEF()) {
+                ctx.closeSession(1011, "WebView is not available on this server build")
+                return@onMessage
+            }
             WebView.handleRequest(ctx)
         }
         ws.onClose { ctx ->
+            if (!EmbeddedRuntimePlatform.supportsCEF()) {
+                return@onClose
+            }
             WebView.removeClient(ctx)
         }
     }

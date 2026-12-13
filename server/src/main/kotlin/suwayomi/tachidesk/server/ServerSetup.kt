@@ -11,7 +11,6 @@ import android.os.Looper
 import app.komu.library.LibraryCommitGate
 import ch.qos.logback.classic.Level
 import com.typesafe.config.ConfigRenderOptions
-import dorkbox.updates.Updates
 import eu.kanade.tachiyomi.App
 import eu.kanade.tachiyomi.createAppModule
 import eu.kanade.tachiyomi.network.NetworkHelper
@@ -28,11 +27,9 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import org.cef.network.CefCookieManager
 import org.koin.core.context.startKoin
 import org.koin.core.module.Module
 import org.koin.dsl.module
-import suwayomi.tachidesk.global.impl.KcefWebView.Companion.toCefCookie
 import suwayomi.tachidesk.global.impl.sync.SyncManager
 import suwayomi.tachidesk.graphql.types.DatabaseType
 import suwayomi.tachidesk.i18n.LocalizationHelper
@@ -50,9 +47,9 @@ import suwayomi.tachidesk.server.database.databaseUp
 import suwayomi.tachidesk.server.generated.BuildConfig
 import suwayomi.tachidesk.server.settings.SettingsRegistry
 import suwayomi.tachidesk.server.util.AppMutex.handleAppMutex
-import suwayomi.tachidesk.server.util.CEFManager
 import suwayomi.tachidesk.server.util.ConfigTypeRegistration
 import suwayomi.tachidesk.server.util.ExitCode
+import suwayomi.tachidesk.server.util.KcefRuntimeSupport
 import suwayomi.tachidesk.server.util.SystemTray
 import suwayomi.tachidesk.server.util.shutdownApp
 import uy.kohesive.injekt.Injekt
@@ -60,8 +57,6 @@ import uy.kohesive.injekt.api.get
 import xyz.nulldev.androidcompat.AndroidCompat
 import xyz.nulldev.androidcompat.AndroidCompatInitializer
 import xyz.nulldev.androidcompat.androidCompatModule
-import xyz.nulldev.androidcompat.webkit.CefHelper
-import xyz.nulldev.androidcompat.webkit.KcefWebViewProvider
 import xyz.nulldev.ts.config.ApplicationRootDir
 import xyz.nulldev.ts.config.BASE_LOGGER_NAME
 import xyz.nulldev.ts.config.GlobalConfigManager
@@ -289,40 +284,18 @@ internal fun applicationSetup(startupTimer: StartupPhaseTimer) {
     val app =
         startupTimer.measure("koin") {
             val instance = App()
+            val koinModules =
+                buildList {
+                    add(createAppModule(instance))
+                    add(androidCompatModule())
+                    add(configManagerModule())
+                    add(serverModule(applicationDirs))
+                    if (EmbeddedRuntimePlatform.supportsCEF()) {
+                        add(KcefRuntimeSupport.koinModule())
+                    }
+                }
             startKoin {
-                modules(
-                    createAppModule(instance),
-                    androidCompatModule(),
-                    configManagerModule(),
-                    serverModule(applicationDirs),
-                    module {
-                        single<KcefWebViewProvider.InitBrowserHandler> {
-                            object : KcefWebViewProvider.InitBrowserHandler {
-                                override fun init(provider: KcefWebViewProvider) {
-                                    val networkHelper = Injekt.get<NetworkHelper>()
-                                    val logger = KotlinLogging.logger {}
-                                    logger.info { "Start loading cookies" }
-                                    CefCookieManager.getGlobalManager().apply {
-                                        val cookies = networkHelper.cookieStore.getStoredCookies()
-                                        for (cookie in cookies) {
-                                            try {
-                                                if (!setCookie(
-                                                        "https://" + cookie.domain,
-                                                        cookie.toCefCookie(),
-                                                    )
-                                                ) {
-                                                    throw Exception()
-                                                }
-                                            } catch (e: Exception) {
-                                                logger.warn(e) { "Loading cookie ${cookie.name} failed" }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    },
-                )
+                modules(koinModules)
             }
 
             // Make sure only one instance of the app is running
@@ -451,24 +424,26 @@ internal fun applicationSetup(startupTimer: StartupPhaseTimer) {
         ignoreInitialValue = true,
     )
 
-    // create system tray
-    Updates.ENABLE = false
-    serverConfig.subscribeTo(
-        serverConfig.systemTrayEnabled,
-        { systemTrayEnabled ->
-            try {
-                if (systemTrayEnabled) {
-                    SystemTray.create()
-                } else {
-                    SystemTray.remove()
+    // create system tray (desktop only when dorkbox SystemTray is bundled)
+    if (EmbeddedRuntimePlatform.supportsSystemTray()) {
+        SystemTray.disableUpdateChecks()
+        serverConfig.subscribeTo(
+            serverConfig.systemTrayEnabled,
+            { systemTrayEnabled ->
+                try {
+                    if (systemTrayEnabled) {
+                        SystemTray.create()
+                    } else {
+                        SystemTray.remove()
+                    }
+                } catch (e: Throwable) {
+                    // cover both java.lang.Exception and java.lang.Error
+                    logger.error(e) { "Failed to create/remove SystemTray due to" }
                 }
-            } catch (e: Throwable) {
-                // cover both java.lang.Exception and java.lang.Error
-                logger.error(e) { "Failed to create/remove SystemTray due to" }
-            }
-        },
-        ignoreInitialValue = false,
-    )
+            },
+            ignoreInitialValue = false,
+        )
+    }
 
     setLogLevelFor("org.eclipse.jetty", Level.OFF)
     setLogLevelFor("com.zaxxer.hikari", Level.WARN)
@@ -552,10 +527,10 @@ internal fun applicationSetup(startupTimer: StartupPhaseTimer) {
     // Extension WebViews on iOS use AndroidCompat's iOS provider factory.
     if (EmbeddedRuntimePlatform.supportsCEF()) {
         GlobalScope.launch {
-            CEFManager.init()
+            KcefRuntimeSupport.startAsync()
         }
-    } else {
-        CefHelper.cefApp.value = Result.failure(CefHelper.CefException("CEF is not available on this platform"))
+    } else if (EmbeddedRuntimePlatform.isCefRuntimePresent()) {
+        KcefRuntimeSupport.markUnavailable()
     }
 
     serverConfig.subscribeTo(

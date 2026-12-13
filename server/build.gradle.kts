@@ -1,8 +1,10 @@
+import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 import de.undercouch.gradle.tasks.download.Download
 import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
 import suwayomi.gradle.VerifyJavaArtifactTask
 import java.security.MessageDigest
 import java.time.Instant
+import java.util.zip.ZipFile
 
 plugins {
     id(
@@ -244,7 +246,7 @@ tasks {
             }
         }
 
-    shadowJar {
+    fun ShadowJar.configureCommonFatJar(classifier: String) {
         isZip64 = true
         isPreserveFileTimestamps = false
         isReproducibleFileOrder = true
@@ -261,13 +263,32 @@ tasks {
         }
         archiveBaseName.set(rootProject.name)
         archiveVersion.set(getTachideskVersion())
-        archiveClassifier.set("")
+        archiveClassifier.set(classifier)
         destinationDirectory.set(File("$rootDir/server/build"))
         // The embedded server is launched as one classpath JAR. Module
         // descriptors from individual dependencies become false and
         // order-dependent once Shadow merges those dependencies together.
         exclude("module-info.class")
         exclude("META-INF/versions/**/module-info.class")
+        // Strip merged dependency JAR signatures (e.g. BouncyCastle META-INF/*.RSA/*.SF)
+        // so the JVM launcher never rejects the fat JAR with SecurityException.
+        exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA", "META-INF/*.EC")
+        // Strip AOSP UI resources bundled inside android-jar (wallpapers, drawables,
+        // layouts, compiled resources.arsc, demo assets) while preserving all stub
+        // classes, dex2jar's res/Hex.class, and AOSP NOTICES/*.
+        exclude { details ->
+            val path = details.path
+            path == "resources.arsc" ||
+                path == "AndroidManifest.xml" ||
+                path.startsWith("assets/") ||
+                (path.startsWith("res/") && !path.endsWith(".class"))
+        }
+        // Exclude three unreferenced NotoSans TTF fonts (~10.6 MB compressed);
+        // AndroidCompat Typeface.java only loads NotoSans, NotoSerif, NotoSansMono,
+        // NotoSansSymbols2, and NotoEmoji.
+        exclude("font/NotoSans/NotoColorEmoji-Regular.ttf")
+        exclude("font/NotoSans/NotoSerif-Italic-VariableFont_wdth,wght.ttf")
+        exclude("font/NotoSans/NotoSans-Italic-VariableFont_wdth,wght.ttf")
         // Keep one class/resource definition while allowing every service provider
         // to reach Shadow's merger. OpenJ9 must not depend on duplicate ZIP order.
         duplicatesStrategy = DuplicatesStrategy.EXCLUDE
@@ -289,6 +310,41 @@ tasks {
         }
     }
 
+    shadowJar {
+        configureCommonFatJar(classifier = "")
+    }
+
+    val embeddedShadowJar =
+        register<ShadowJar>("embeddedShadowJar") {
+            group = "shadow"
+            description = "Builds the slimmed embedded iOS/arm64 fat JAR without desktop-only dependencies"
+            from(sourceSets.main.get().output)
+            configurations.set(listOf(project.configurations.runtimeClasspath.get()))
+            configureCommonFatJar(classifier = "embedded")
+            // Exclude foreign desktop OS native binaries while keeping macOS arm64
+            // WebP writer and zstd-kmp dylibs for host Apple Silicon qualification.
+            exclude("native/Linux/**")
+            exclude("native/Windows/**")
+            exclude("native/Mac/x86_64/**")
+            exclude("jni/amd64/**")
+            exclude("jni/x86_64/**")
+            exclude("jni/aarch64/*.so")
+            exclude("jni/aarch64/*.dll")
+            dependencies {
+                // Desktop KCEF/JCEF browser (iOS uses WKWebViewProvider via JsExecutor JNI).
+                exclude(dependency("org.jetbrains.intellij.deps.jcef:jcef:.*"))
+                // Desktop SystemTray and JNA (iOS/macOS/Linux AppDirs does not use JNA).
+                exclude(dependency("com.dorkbox:.*:.*"))
+                exclude(dependency("net.java.dev.jna:.*:.*"))
+                // PostgreSQL JDBC driver (embedded iOS is H2-only).
+                exclude(dependency("org.postgresql:postgresql:.*"))
+                exclude(dependency("org.checkerframework:checker-qual:.*"))
+                // Apache Batik SVG rasterizer pulled by moko-resources (server:i18n has zero SVGs/images).
+                exclude(dependency("org.apache.xmlgraphics:.*:.*"))
+                exclude(dependency("xml-apis:xml-apis-ext:.*"))
+            }
+        }
+
     val verifyEmbeddedJava17Artifact =
         register<VerifyJavaArtifactTask>("verifyEmbeddedJava17Artifact") {
             group = "verification"
@@ -298,8 +354,109 @@ tasks {
             targetJava.set(libs.versions.jvmTarget.map(String::toInt))
         }
 
+    val verifyEmbeddedSlimJava17Artifact =
+        register<VerifyJavaArtifactTask>("verifyEmbeddedSlimJava17Artifact") {
+            group = "verification"
+            description = "Verifies Java 17 bytecode compatibility for the slimmed embedded fat JAR"
+            dependsOn(embeddedShadowJar)
+            archiveFile.set(embeddedShadowJar.flatMap { it.archiveFile })
+            targetJava.set(libs.versions.jvmTarget.map(String::toInt))
+        }
+
+    val verifyEmbeddedSlimPackaging =
+        register("verifyEmbeddedSlimPackaging") {
+            group = "verification"
+            description = "Verifies required classes/SPIs/notices are kept and stripped desktop surfaces are absent"
+            dependsOn(embeddedShadowJar)
+            val jarFile = embeddedShadowJar.flatMap { it.archiveFile }
+            inputs.file(jarFile)
+            doLast {
+                val archive = jarFile.get().asFile
+                ZipFile(archive).use { zip ->
+                    val entries =
+                        zip
+                            .entries()
+                            .asSequence()
+                            .map { it.name }
+                            .toSet()
+                    val sigOffender =
+                        entries.firstOrNull {
+                            it.startsWith("META-INF/") &&
+                                (it.endsWith(".SF") || it.endsWith(".DSA") || it.endsWith(".RSA") || it.endsWith(".EC"))
+                        }
+                    check(sigOffender == null) { "Embedded fat JAR must not contain merged JAR signatures: $sigOffender" }
+                    val requiredEntries =
+                        listOf(
+                            "suwayomi/tachidesk/MainKt.class",
+                            "app/komu/security/EmbeddedCapabilityHandler.class",
+                            "res/Hex.class",
+                            "NOTICES/libcore-NOTICE",
+                            "NOTICES/ojluni-NOTICE",
+                            "h2-migration/h2-1.4.200.bin",
+                            "font/NotoSans/NotoSans-VariableFont_wdth,wght.ttf",
+                            "font/NotoSans/NotoSerif-VariableFont_wdth,wght.ttf",
+                            "font/NotoSans/NotoSansMono-VariableFont_wdth,wght.ttf",
+                            "font/NotoSans/NotoSansSymbols2-Regular.ttf",
+                            "font/NotoSans/NotoEmoji-VariableFont_wght.ttf",
+                            "native/Mac/aarch64/libwebp-imageio.dylib",
+                            "jni/aarch64/libzstd-kmp.dylib",
+                        )
+                    for (required in requiredEntries) {
+                        check(required in entries) { "Embedded fat JAR is missing required entry: $required" }
+                    }
+                    val forbiddenPrefixes =
+                        listOf(
+                            "com/jetbrains/cef/",
+                            "org/cef/",
+                            "dorkbox/",
+                            "com/sun/jna/",
+                            "org/postgresql/",
+                            "org/apache/batik/",
+                            "org/apache/xmlgraphics/",
+                            "native/Linux/",
+                            "native/Windows/",
+                            "native/Mac/x86_64/",
+                            "jni/amd64/",
+                            "jni/x86_64/",
+                            "assets/",
+                        )
+                    for (prefix in forbiddenPrefixes) {
+                        val offender = entries.firstOrNull { it.startsWith(prefix) }
+                        check(offender == null) { "Embedded fat JAR still contains stripped surface '$prefix': $offender" }
+                    }
+                    val forbiddenExact =
+                        listOf(
+                            "resources.arsc",
+                            "AndroidManifest.xml",
+                            "font/NotoSans/NotoColorEmoji-Regular.ttf",
+                            "font/NotoSans/NotoSerif-Italic-VariableFont_wdth,wght.ttf",
+                            "font/NotoSans/NotoSans-Italic-VariableFont_wdth,wght.ttf",
+                        )
+                    for (exact in forbiddenExact) {
+                        check(exact !in entries) { "Embedded fat JAR still contains stripped entry: $exact" }
+                    }
+                    val sqlDrivers =
+                        zip
+                            .getEntry("META-INF/services/java.sql.Driver")
+                            ?.let { zip.getInputStream(it).bufferedReader().readText() }
+                            .orEmpty()
+                    check("org.h2.Driver" in sqlDrivers) { "H2 JDBC driver missing from META-INF/services/java.sql.Driver" }
+                    check("org.postgresql.Driver" !in sqlDrivers) { "PostgreSQL driver must be absent from embedded java.sql.Driver" }
+
+                    val imageWriters =
+                        zip
+                            .getEntry("META-INF/services/javax.imageio.spi.ImageWriterSpi")
+                            ?.let { zip.getInputStream(it).bufferedReader().readText() }
+                            .orEmpty()
+                    check("com.luciad.imageio.webp.WebPImageWriterSpi" in imageWriters) {
+                        "WebPImageWriterSpi missing from embedded META-INF/services/javax.imageio.spi.ImageWriterSpi"
+                    }
+                }
+            }
+        }
+
     check {
-        dependsOn(verifyEmbeddedJava17Artifact)
+        dependsOn(verifyEmbeddedJava17Artifact, verifyEmbeddedSlimJava17Artifact, verifyEmbeddedSlimPackaging)
     }
 
     test {

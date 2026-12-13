@@ -9,6 +9,7 @@ package suwayomi.tachidesk.server.util
 
 import dorkbox.systemTray.MenuItem
 import dorkbox.systemTray.SystemTray
+import dorkbox.updates.Updates
 import dorkbox.util.CacheUtil
 import io.github.oshai.kotlinlogging.KotlinLogging
 import suwayomi.tachidesk.server.ServerConfig
@@ -20,6 +21,10 @@ import suwayomi.tachidesk.server.util.ExitCode.Success
 object SystemTray {
     private val logger = KotlinLogging.logger { }
     private var instance: SystemTray? = null
+
+    fun disableUpdateChecks() {
+        Updates.ENABLE = false
+    }
 
     fun create() {
         instance =

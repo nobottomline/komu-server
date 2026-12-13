@@ -37,7 +37,15 @@ object WebViewProviders {
 
     fun isIOS(platform: String? = System.getProperty(PLATFORM_PROPERTY)): Boolean = platform == IOS
 
-    fun factoryFor(platform: String? = System.getProperty(PLATFORM_PROPERTY)): CallableArgument<WebView, WebViewProvider> =
+    fun isKcefAvailable(): Boolean =
+        runCatching {
+            Class.forName("org.cef.CefApp", false, WebViewProviders::class.java.classLoader)
+        }.isSuccess
+
+    fun factoryFor(
+        platform: String? = System.getProperty(PLATFORM_PROPERTY),
+        kcefAvailable: Boolean = isKcefAvailable(),
+    ): CallableArgument<WebView, WebViewProvider> =
         if (isIOS(platform)) {
             iosSelected = true
             CallableArgument { view: WebView ->
@@ -49,9 +57,17 @@ object WebViewProviders {
                 WKWebViewSessions.install(engine)
                 WKWebViewProvider(view, engine)
             }
-        } else {
+        } else if (kcefAvailable) {
             iosSelected = false
             CallableArgument { view: WebView -> KcefWebViewProvider(view) }
+        } else {
+            iosSelected = false
+            CallableArgument { _: WebView ->
+                throw WebViewUnavailableException(
+                    WebViewUnavailableException.Reason.NATIVE_BRIDGE_MISSING,
+                    "KCEF is not bundled in this embedded server artifact",
+                )
+            }
         }
 
     /** The glue's supported features: [base] plus those of the selected provider. */

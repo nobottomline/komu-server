@@ -47,6 +47,7 @@ class ExtensionRepositoryURLTest {
         assertEquals(expected, ExtensionStoreEgress.canonicalKey(raw))
         assertEquals(expected, ExtensionStoreEgress.canonicalKey(rawRefs))
         assertEquals(expected, ExtensionStoreEgress.canonicalKey(rawUser))
-        assertTrue(ExtensionStoreEgress.canonicalKey("https://keiyoushi.github.io/extensions/repo.json").startsWith("https://keiyoushi.github.io/"))
+        val thirdParty = ExtensionStoreEgress.canonicalKey("https://keiyoushi.github.io/extensions/repo.json")
+        assertTrue(thirdParty.startsWith("https://keiyoushi.github.io/"))
     }
 }

@@ -45,6 +45,9 @@ object DBManager {
             HikariConfig().apply {
                 when (serverConfig.databaseType.value) {
                     DatabaseType.POSTGRESQL -> {
+                        check(EmbeddedRuntimePlatform.supportsPostgreSQL()) {
+                            "PostgreSQL is not supported in this embedded server build; configure databaseType = H2"
+                        }
                         jdbcUrl = "jdbc:${serverConfig.databaseUrl.value}"
                         driverClassName = "org.postgresql.Driver"
                         username = serverConfig.databaseUsername.value
@@ -116,6 +119,9 @@ object DBManager {
         } else {
             when (serverConfig.databaseType.value) {
                 DatabaseType.POSTGRESQL -> {
+                    check(EmbeddedRuntimePlatform.supportsPostgreSQL()) {
+                        "PostgreSQL is not supported in this embedded server build; configure databaseType = H2"
+                    }
                     Database.connect(
                         "jdbc:${serverConfig.databaseUrl.value}",
                         "org.postgresql.Driver",
