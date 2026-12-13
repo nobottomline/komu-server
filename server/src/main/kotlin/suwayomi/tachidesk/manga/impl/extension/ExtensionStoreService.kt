@@ -18,6 +18,7 @@ import okio.BufferedSource
 import okio.buffer
 import okio.gzip
 import org.jetbrains.exposed.v1.core.ResultRow
+import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
@@ -33,6 +34,7 @@ import suwayomi.tachidesk.manga.impl.extension.github.toExtensionInfos
 import suwayomi.tachidesk.manga.model.dataclass.ExtensionInfo
 import suwayomi.tachidesk.manga.model.dataclass.ExtensionStore
 import suwayomi.tachidesk.manga.model.table.ExtensionStoreTable
+import suwayomi.tachidesk.manga.model.table.ExtensionTable
 import suwayomi.tachidesk.server.serverConfig
 import uy.kohesive.injekt.injectLazy
 import kotlin.coroutines.cancellation.CancellationException
@@ -101,7 +103,7 @@ object ExtensionStoreService {
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            logger.error(e) { "Failed to fetch extension store '$indexUrl'" }
+            logger.error(e) { "Failed to fetch extension store (host=${ExtensionStoreEgress.sanitizedHostForLog(indexUrl)})" }
             throw e
         }
     }
@@ -201,24 +203,41 @@ object ExtensionStoreService {
 
     /**
      * Removes any store matching [url] directly or by local canonical GitHub alias
-     * without making remote network requests. Installed extensions remain intact.
+     * without making remote network requests, and immediately reconciles local
+     * [ExtensionTable] availability while preserving installed extensions.
      */
     fun removeMatching(url: String): Int =
         ExtensionStoreArtifactLedger.withMutationLock {
             val trimmed = url.trim()
             val targetKey = ExtensionStoreEgress.canonicalKey(trimmed)
             transaction {
-                val matchingIds =
+                val matchingRows =
                     ExtensionStoreTable
                         .selectAll()
                         .filter { row ->
                             val existingUrl = row[ExtensionStoreTable.indexUrl]
                             existingUrl == trimmed || ExtensionStoreEgress.canonicalKey(existingUrl) == targetKey
-                        }.map { it[ExtensionStoreTable.id] }
-                if (matchingIds.isEmpty()) {
+                        }
+                if (matchingRows.isEmpty()) {
                     0
                 } else {
-                    ExtensionStoreTable.deleteWhere { ExtensionStoreTable.id inList matchingIds }
+                    val matchingIds = matchingRows.map { it[ExtensionStoreTable.id] }
+                    val removedIndexUrls = matchingRows.map { it[ExtensionStoreTable.indexUrl] }
+                    val deleted = ExtensionStoreTable.deleteWhere { ExtensionStoreTable.id inList matchingIds }
+                    // Immediately remove uninstalled entries advertised only by the deleted store,
+                    // and detach published artifact URLs on installed entries while keeping them installed.
+                    ExtensionTable.deleteWhere {
+                        (ExtensionTable.storeIndexUrl inList removedIndexUrls) and (ExtensionTable.isInstalled eq false)
+                    }
+                    ExtensionTable.update({
+                        (ExtensionTable.storeIndexUrl inList removedIndexUrls) and (ExtensionTable.isInstalled eq true)
+                    }) {
+                        it[ExtensionTable.storeIndexUrl] = null
+                        it[ExtensionTable.apkUrl] = null
+                        it[ExtensionTable.jarUrl] = null
+                        it[ExtensionTable.hasUpdate] = false
+                    }
+                    deleted
                 }
             }
         }
@@ -279,7 +298,9 @@ object ExtensionStoreService {
                     store
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                    logger.warn(e) { "Failed to fetch extension store '$oldName ($oldIndexUrl)'" }
+                    logger.warn(e) {
+                        "Failed to fetch extension store '$oldName' (host=${ExtensionStoreEgress.sanitizedHostForLog(oldIndexUrl)})"
+                    }
                     null
                 }
             }
@@ -312,41 +333,48 @@ object ExtensionStoreService {
 
     suspend fun syncPrefsToDb() {
         val prefUrls = serverConfig.extensionStores.value.toSet()
+        val prefCanonicalKeys = prefUrls.mapTo(mutableSetOf()) { ExtensionStoreEgress.canonicalKey(it) }
 
-        val dbStores =
+        val dbRows =
             transaction {
-                ExtensionStoreTable.selectAll().associateBy { it[ExtensionStoreTable.indexUrl] }
+                ExtensionStoreTable.selectAll().toList()
             }
+        val dbCanonicalKeys = dbRows.mapTo(mutableSetOf()) { ExtensionStoreEgress.canonicalKey(it[ExtensionStoreTable.indexUrl]) }
 
-        val toAdd = prefUrls - dbStores.keys
-        val toRemove = (dbStores.keys - prefUrls).toMutableSet()
-        var needsPrefUpdate = toRemove.isNotEmpty()
+        // Match prefs against existing DB registrations by canonical key first so a GitHub alias
+        // in preferences never deletes or overwrites an existing registered store and its signingKey.
+        val toAdd = prefUrls.filter { ExtensionStoreEgress.canonicalKey(it) !in dbCanonicalKeys }
+        val toRemove =
+            dbRows
+                .filter { ExtensionStoreEgress.canonicalKey(it[ExtensionStoreTable.indexUrl]) !in prefCanonicalKeys }
+                .map { it[ExtensionStoreTable.indexUrl] }
+                .toMutableSet()
+        var needsPrefUpdate =
+            toRemove.isNotEmpty() ||
+                prefUrls.any { prefUrl ->
+                    dbRows.none { it[ExtensionStoreTable.indexUrl] == prefUrl } &&
+                        ExtensionStoreEgress.canonicalKey(prefUrl) in dbCanonicalKeys
+                }
 
         toAdd.forEach { url ->
             try {
                 val store = fetch(url)
                 val inserted = addIfAbsent(store)
-                if (store.indexUrl != url) {
-                    if (inserted) {
-                        remove(url)
-                    }
-                    needsPrefUpdate = true
-                    toRemove -= store.indexUrl
-                } else if (!inserted) {
+                val storeKey = ExtensionStoreEgress.canonicalKey(store.indexUrl)
+                toRemove.removeAll { it == store.indexUrl || ExtensionStoreEgress.canonicalKey(it) == storeKey }
+                if (store.indexUrl != url || !inserted) {
                     needsPrefUpdate = true
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                logger.warn(e) { "Failed to sync preference store '$url' to database" }
+                logger.warn(e) {
+                    "Failed to sync preference store (host=${ExtensionStoreEgress.sanitizedHostForLog(url)}) to database"
+                }
             }
         }
 
         if (toRemove.isNotEmpty()) {
-            ExtensionStoreArtifactLedger.withMutationLock {
-                transaction {
-                    ExtensionStoreTable.deleteWhere { ExtensionStoreTable.indexUrl inList toRemove.toList() }
-                }
-            }
+            toRemove.forEach { removeMatching(it) }
         }
         if (needsPrefUpdate) {
             syncDbToPrefs()

@@ -187,6 +187,8 @@ class ExtensionStoreEgressTest {
             }
 
             val dest = java.nio.file.Files.createTempFile("egress-apk-", ".apk")
+            val existing = java.nio.file.Files.createTempFile("egress-existing-", ".apk")
+            java.nio.file.Files.writeString(existing, "keep-me")
             val oversizeDest = dest.resolveSibling("egress-oversize-${System.nanoTime()}.apk")
             try {
                 permissive.downloadToFile(referenceClient, "${base()}/ok", dest, maxBytes = 64)
@@ -195,9 +197,38 @@ class ExtensionStoreEgressTest {
                     permissive.downloadToFile(referenceClient, "${base()}/too-big", oversizeDest, maxBytes = 64)
                 }
                 assertEquals(false, java.nio.file.Files.exists(oversizeDest), "oversized artifact must not be left behind")
+                // Failed download targeting an existing path must never delete the caller's pre-existing file.
+                assertFailsWith<ExtensionStoreEgressRefused> {
+                    permissive.downloadToFile(referenceClient, "${base()}/too-big", existing, maxBytes = 64)
+                }
+                assertEquals("keep-me", java.nio.file.Files.readString(existing))
             } finally {
                 java.nio.file.Files.deleteIfExists(dest)
+                java.nio.file.Files.deleteIfExists(existing)
                 java.nio.file.Files.deleteIfExists(oversizeDest)
+            }
+        }
+
+    @Test
+    fun `blocks numeric IPv4 loopback encoding before opening a TCP connection`() =
+        runBlocking {
+            val accepted = java.util.concurrent.atomic.AtomicInteger(0)
+            java.net.ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { listener ->
+                listener.soTimeout = 1_500
+                val acceptor =
+                    kotlin.concurrent.thread(isDaemon = true) {
+                        runCatching {
+                            listener.accept().use { accepted.incrementAndGet() }
+                        }
+                    }
+                // 2130706433 == 127.0.0.1; requireHttps = false exercises socket connect guard on HTTP
+                val publicOnlyHttp = ExtensionStoreEgress(requireHttps = false)
+                assertFailsWith<ExtensionStoreEgressRefused> {
+                    publicOnlyHttp.getBytes(OkHttpClient(), "http://2130706433:${listener.localPort}/ok")
+                }
+                listener.close()
+                acceptor.join(2_000)
+                assertEquals(0, accepted.get(), "refused numeric IPv4 must never receive a TCP connection")
             }
         }
 }

@@ -48,10 +48,15 @@ object TemporaryFileStorage {
         check(file.startsWith(folder)) {
             "File $token is not in ${folder.name}"
         }
-        content.use { inStream ->
-            file.outputStream().use {
-                inStream.copyTo(it)
+        try {
+            content.use { inStream ->
+                file.outputStream().use {
+                    inStream.copyTo(it)
+                }
             }
+        } catch (e: Throwable) {
+            runCatching { file.deleteIfExists() }
+            throw e
         }
         files[token] = StoredFile(file, filename)
         GlobalScope.launch {

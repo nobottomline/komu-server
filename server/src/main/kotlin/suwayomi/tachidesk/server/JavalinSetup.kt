@@ -171,9 +171,7 @@ object JavalinSetup {
                             KomuCoverController.register()
                         }
 
-                        if (!EmbeddedRuntimePlatform.isIOS()) {
-                            OpdsAPI.defineEndpoints()
-                        }
+                        OpdsAPI.defineEndpoints()
                         // Expedia GraphQL discovers schema classes through classpath scanning.
                         // OpenJ9's embedded fat-JAR BuiltinClassLoader does not expose those
                         // entries to the scanner, so initializing GraphQL would abort startup.

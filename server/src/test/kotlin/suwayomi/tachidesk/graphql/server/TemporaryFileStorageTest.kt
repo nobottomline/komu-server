@@ -33,4 +33,26 @@ class TemporaryFileStorageTest {
             TemporaryFileStorage.retrieveFile("missing-token.tachibk")
         }
     }
+
+    @Test
+    fun `cleans up partial file when input stream fails mid-write`() {
+        val probeToken = TemporaryFileStorage.saveFile("probe.tachibk", ByteArrayInputStream("ok".toByteArray()))
+        val folder = TemporaryFileStorage.retrieveFile(probeToken).path.parent
+        val beforeCount = java.nio.file.Files.list(folder).use { it.count() }
+
+        val failingStream =
+            object : java.io.InputStream() {
+                private var calls = 0
+
+                override fun read(): Int {
+                    if (calls++ < 4) return 'x'.code
+                    throw java.io.IOException("simulated export interruption")
+                }
+            }
+        assertFailsWith<java.io.IOException> {
+            TemporaryFileStorage.saveFile("broken.tachibk", failingStream)
+        }
+        val afterCount = java.nio.file.Files.list(folder).use { it.count() }
+        assertEquals(beforeCount, afterCount, "failed saveFile must not leave a partial file behind")
+    }
 }

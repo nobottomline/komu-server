@@ -87,11 +87,22 @@ object Extension {
     private val installMutex = Mutex()
 
     private suspend fun fetchExtensionFile(url: String): Path {
-        val name = Uri.parse(url).lastPathSegment!!
-        val savePath = Path(applicationDirs.tempRoot) / "extensions" / name
-        // download jar file
-        downloadExtension(url, savePath)
-
+        val stagingDir = (Path(applicationDirs.tempRoot) / "extensions").toAbsolutePath().normalize()
+        stagingDir.createDirectories()
+        val rawName = Uri.parse(url).lastPathSegment.orEmpty().lowercase()
+        val suffix =
+            when {
+                rawName.endsWith(".jar") -> ".jar"
+                rawName.endsWith(".apk") -> ".apk"
+                else -> ".apk"
+            }
+        val savePath = java.nio.file.Files.createTempFile(stagingDir, "ext-", suffix)
+        try {
+            downloadExtension(url, savePath)
+        } catch (e: Throwable) {
+            runCatching { savePath.deleteIfExists() }
+            throw e
+        }
         return savePath
     }
 
@@ -102,13 +113,29 @@ object Extension {
         operation: PublishedInstallOperation,
     ): String {
         logger.debug { "Installing $pkgName" }
-        val extension =
+        val (extension, storeRegistered) =
             transaction {
-                ExtensionTable
-                    .select(ExtensionTable.apkUrl, ExtensionTable.jarUrl, ExtensionTable.isInstalled)
-                    .where { ExtensionTable.pkgName eq pkgName }
-                    .firstOrNull()
-            } ?: throw NoSuchElementException("Could not find extension for $pkgName")
+                val row =
+                    ExtensionTable
+                        .select(
+                            ExtensionTable.apkUrl,
+                            ExtensionTable.jarUrl,
+                            ExtensionTable.isInstalled,
+                            ExtensionTable.storeIndexUrl,
+                        ).where { ExtensionTable.pkgName eq pkgName }
+                        .firstOrNull() ?: return@transaction null to false
+                val storeUrl = row[ExtensionTable.storeIndexUrl]
+                val registered =
+                    storeUrl != null &&
+                        suwayomi.tachidesk.manga.model.table.ExtensionStoreTable
+                            .selectAll()
+                            .where { suwayomi.tachidesk.manga.model.table.ExtensionStoreTable.indexUrl eq storeUrl }
+                            .any()
+                row to registered
+            }
+        if (extension == null) {
+            throw NoSuchElementException("Could not find extension for $pkgName")
+        }
         val jarUrl = extension[ExtensionTable.jarUrl]
         val apkUrl = extension[ExtensionTable.apkUrl]
         val selectedArtifact = ExtensionInstallArtifactPolicy.selectPublishedArtifact(apkUrl, jarUrl)
@@ -122,6 +149,9 @@ object Extension {
             }
 
             ExtensionInstallArtifactPolicy.Kind.APK -> {
+                check(storeRegistered) {
+                    "Extension store for $pkgName is no longer registered"
+                }
                 installExtension(operation.forceReinstall, InstallOrigin.PUBLISHED_STORE) {
                     val apk = fetchExtensionFile(selectedArtifact.url)
                     val packageInfo = getPackageInfo(apk)

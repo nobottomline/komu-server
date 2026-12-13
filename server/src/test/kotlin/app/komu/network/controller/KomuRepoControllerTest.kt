@@ -1,7 +1,10 @@
 package app.komu.network.controller
 
 import io.javalin.http.HttpStatus
+import kotlinx.coroutines.runBlocking
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
@@ -9,6 +12,8 @@ import org.junit.jupiter.api.Test
 import suwayomi.tachidesk.manga.impl.extension.ExtensionStoreService
 import suwayomi.tachidesk.manga.model.dataclass.ExtensionStore
 import suwayomi.tachidesk.manga.model.table.ExtensionStoreTable
+import suwayomi.tachidesk.manga.model.table.ExtensionTable
+import suwayomi.tachidesk.server.serverConfig
 import suwayomi.tachidesk.test.ApplicationTest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -153,6 +158,94 @@ class KomuRepoControllerTest : ApplicationTest() {
         assertFalse(rawUrl in (removed.stores ?: emptyList()))
         assertTrue(unreachableStore in (removed.stores ?: emptyList()))
         assertFalse(ExtensionStoreService.hasMatchingStore(rawUrl))
+    }
+
+    @Test
+    fun `syncPrefsToDb with github alias preserves existing store registration and signingKey`() =
+        runBlocking {
+            val rawUrl = "https://github.com/keiyoushi/extensions/raw/repo/index.pb"
+            val rawUserAlias = "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.pb"
+            createdUrls.add(rawUrl)
+
+            assertEquals(
+                HttpStatus.CREATED,
+                KomuRepoController.addRepo(rawUrl, fetchStore = { fakeStore(it, signingKey = "pinned-key") }, onAdded = {}).status,
+            )
+
+            // Replace prefs with the alias form and run syncPrefsToDb: must NOT delete or overwrite signingKey.
+            serverConfig.extensionStores.value = listOf(rawUserAlias)
+            ExtensionStoreService.syncPrefsToDb()
+
+            val row =
+                transaction {
+                    ExtensionStoreTable
+                        .selectAll()
+                        .where { ExtensionStoreTable.indexUrl eq rawUrl }
+                        .singleOrNull()
+                }
+            assertTrue(row != null, "existing store row must survive alias pref sync")
+            assertEquals("pinned-key", row[ExtensionStoreTable.signingKey])
+            assertTrue(rawUrl in serverConfig.extensionStores.value)
+        }
+
+    @Test
+    fun `DELETE clears uninstalled store entries while keeping installed extensions detached`() {
+        val storeUrl = "https://github.com/keiyoushi/extensions/raw/repo/index.pb"
+        val uninstalledPkg = "eu.kanade.tachiyomi.extension.test.uninstalled"
+        val installedPkg = "eu.kanade.tachiyomi.extension.test.installed"
+        createdUrls.add(storeUrl)
+
+        assertEquals(HttpStatus.CREATED, KomuRepoController.addRepo(storeUrl, fetchStore = { fakeStore(it) }, onAdded = {}).status)
+        try {
+            transaction {
+                ExtensionTable.insert {
+                    it[pkgName] = uninstalledPkg
+                    it[name] = "Uninstalled Ext"
+                    it[versionName] = "1.6.1"
+                    it[versionCode] = 1
+                    it[extensionLib] = "1.6"
+                    it[lang] = "en"
+                    it[isInstalled] = false
+                    it[hasUpdate] = false
+                    it[storeIndexUrl] = storeUrl
+                    it[apkUrl] = "https://example.org/uninstalled.apk"
+                }
+                ExtensionTable.insert {
+                    it[pkgName] = installedPkg
+                    it[name] = "Installed Ext"
+                    it[versionName] = "1.6.1"
+                    it[versionCode] = 1
+                    it[extensionLib] = "1.6"
+                    it[lang] = "en"
+                    it[isInstalled] = true
+                    it[hasUpdate] = true
+                    it[storeIndexUrl] = storeUrl
+                    it[apkUrl] = "https://example.org/installed.apk"
+                }
+            }
+
+            assertEquals(HttpStatus.OK, KomuRepoController.removeRepo(storeUrl).status)
+
+            val uninstalledExists =
+                transaction {
+                    ExtensionTable.selectAll().where { ExtensionTable.pkgName eq uninstalledPkg }.any()
+                }
+            assertFalse(uninstalledExists, "uninstalled entries from removed store must be removed immediately")
+
+            val installedRow =
+                transaction {
+                    ExtensionTable.selectAll().where { ExtensionTable.pkgName eq installedPkg }.single()
+                }
+            assertTrue(installedRow[ExtensionTable.isInstalled])
+            assertEquals(null, installedRow[ExtensionTable.storeIndexUrl])
+            assertEquals(null, installedRow[ExtensionTable.apkUrl])
+            assertFalse(installedRow[ExtensionTable.hasUpdate])
+        } finally {
+            transaction {
+                ExtensionTable.deleteWhere { ExtensionTable.pkgName eq uninstalledPkg }
+                ExtensionTable.deleteWhere { ExtensionTable.pkgName eq installedPkg }
+            }
+        }
     }
 
     @Test

@@ -27,11 +27,15 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
+import java.net.SocketAddress
+import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.io.path.createDirectories
 import kotlin.io.path.createParentDirectories
 import kotlin.io.path.deleteIfExists
 import kotlin.io.path.outputStream
@@ -45,26 +49,26 @@ class ExtensionStoreEgressRefused(
  * Dedicated transport and URL policy for extension store descriptors, indexes,
  * extension lists, published icons, and published APK downloads.
  *
- * Unlike [CoverEgress], extension stores legitimately redirect across public
- * HTTPS hosts (for example `github.com/<owner>/<repo>/raw/...` redirecting to
- * `raw.githubusercontent.com` or GitHub release CDNs). Every initial URL and
- * every redirect hop is validated before connecting on a dedicated direct
- * [OkHttpClient] (never inheriting `CloudflareInterceptor`/FlareSolverr or
- * system SOCKS proxies):
+ * Every initial URL and every redirect hop is validated before connecting on a
+ * dedicated direct [OkHttpClient] (never inheriting `CloudflareInterceptor`/
+ * FlareSolverr or system SOCKS proxies):
  * - HTTPS-only when [requireHttps] is true;
  * - no embedded credentials (userinfo);
  * - no non-public / loopback / link-local / private / CGNAT addresses, checked
- *   on IP literals, every DNS lookup answer, the route socket address, and the
- *   actual connected socket peer address;
- * - direct sockets only (`Socket(Proxy.NO_PROXY)` via [DirectNoProxySocketFactory],
+ *   on IP literals, every DNS lookup answer, BEFORE `Socket.connect` (catching
+ *   alternative numeric IPv4 encodings OkHttp parses without calling `Dns`),
+ *   and again on the connected peer socket address;
+ * - direct sockets only (`Socket(Proxy.NO_PROXY)` via [DirectGuardedSocketFactory],
  *   bypassing JVM `socksProxyHost`);
- * - bounded redirect depth, redirect cycle rejection, and bounded payload size.
+ * - overall call deadline across redirects + body read, bounded redirect depth,
+ *   redirect cycle rejection, and bounded payload size.
  */
 class ExtensionStoreEgress(
     private val requireHttps: Boolean = true,
     private val isAllowedAddress: (InetAddress) -> Boolean = CoverEgress::isPublicAddress,
     private val maximumRedirects: Int = MAXIMUM_REDIRECTS,
     private val maximumBytes: Int = MAXIMUM_BYTES,
+    private val overallTimeoutMillis: Long = DEFAULT_OVERALL_TIMEOUT_MILLIS,
 ) {
     /**
      * Validates a user-submitted extension store URL before fetching it.
@@ -165,8 +169,10 @@ class ExtensionStoreEgress(
         }
 
     /**
-     * Streams a guarded GET directly to [destination] while enforcing [maxBytes]
-     * (for published APK downloads). Deletes any partial file on failure.
+     * Streams a guarded GET into an operation-owned temporary staging file inside
+     * [destination]'s parent directory while enforcing [maxBytes], then atomically
+     * moves it to [destination]. On any failure, only the temporary staging file
+     * owned by this operation is deleted — never a pre-existing [destination].
      */
     suspend fun downloadToFile(
         client: OkHttpClient,
@@ -174,16 +180,19 @@ class ExtensionStoreEgress(
         destination: Path,
         maxBytes: Long = MAXIMUM_APK_BYTES,
     ) {
+        val normalizedDest = destination.toAbsolutePath().normalize()
+        val parentDir = normalizedDest.parent ?: throw ExtensionStoreEgressRefused("Destination has no parent directory")
         executeGuarded(client, url) { response ->
             val body = response.body
             val declaredLength = body.contentLength()
             if (declaredLength > maxBytes) {
                 throw ExtensionStoreEgressRefused("Artifact payload exceeds size limit")
             }
-            destination.createParentDirectories()
+            parentDir.createDirectories()
+            val stagingFile = Files.createTempFile(parentDir, ".egress-", ".part")
             try {
                 body.byteStream().use { input ->
-                    destination.outputStream().buffered().use { out ->
+                    stagingFile.outputStream().buffered().use { out ->
                         val buffer = ByteArray(16 * 1024)
                         var total = 0L
                         while (true) {
@@ -197,8 +206,10 @@ class ExtensionStoreEgress(
                         }
                     }
                 }
+                normalizedDest.createParentDirectories()
+                Files.move(stagingFile, normalizedDest, StandardCopyOption.REPLACE_EXISTING)
             } catch (e: Throwable) {
-                runCatching { destination.deleteIfExists() }
+                runCatching { stagingFile.deleteIfExists() }
                 throw e
             }
         }
@@ -215,6 +226,13 @@ class ExtensionStoreEgress(
         var current = url.toHttpUrlOrNull() ?: throw ExtensionStoreEgressRefused("Not an HTTP URL")
         val visited = mutableSetOf<String>()
         var redirects = 0
+        val effectiveBudgetMs =
+            referenceClient.callTimeoutMillis
+                .takeIf { it > 0 }
+                ?.toLong()
+                ?.coerceAtMost(overallTimeoutMillis)
+                ?: overallTimeoutMillis
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveBudgetMs)
 
         while (true) {
             checkHop(current)
@@ -222,19 +240,41 @@ class ExtensionStoreEgress(
                 throw ExtensionStoreEgressRefused("Redirect cycle detected")
             }
 
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+            if (remainingMs <= 0L) {
+                throw IOException("Extension store fetch exceeded overall timeout")
+            }
+
             val guard = Guard(referenceClient.dns)
+            val socketFactory = DirectGuardedSocketFactory(guard)
             // Build a dedicated clean client rather than deriving from referenceClient:
             // never inherit CloudflareInterceptor/FlareSolverr or system SOCKS proxies.
+            val connectTimeoutMs =
+                referenceClient.connectTimeoutMillis
+                    .toLong()
+                    .coerceAtLeast(10_000L)
+                    .coerceAtMost(remainingMs)
+            val readTimeoutMs =
+                referenceClient.readTimeoutMillis
+                    .toLong()
+                    .coerceAtLeast(30_000L)
+                    .coerceAtMost(remainingMs)
+            val writeTimeoutMs =
+                referenceClient.writeTimeoutMillis
+                    .toLong()
+                    .coerceAtLeast(30_000L)
+                    .coerceAtMost(remainingMs)
             val guardedClient =
                 OkHttpClient
                     .Builder()
-                    .connectTimeout(referenceClient.connectTimeoutMillis.toLong().coerceAtLeast(10_000L), TimeUnit.MILLISECONDS)
-                    .readTimeout(referenceClient.readTimeoutMillis.toLong().coerceAtLeast(30_000L), TimeUnit.MILLISECONDS)
-                    .writeTimeout(referenceClient.writeTimeoutMillis.toLong().coerceAtLeast(30_000L), TimeUnit.MILLISECONDS)
+                    .callTimeout(remainingMs, TimeUnit.MILLISECONDS)
+                    .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+                    .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+                    .writeTimeout(writeTimeoutMs, TimeUnit.MILLISECONDS)
                     .followRedirects(false)
                     .followSslRedirects(false)
                     .proxy(Proxy.NO_PROXY)
-                    .socketFactory(DirectNoProxySocketFactory)
+                    .socketFactory(socketFactory)
                     .dns(guard)
                     .addNetworkInterceptor(guard)
                     .build()
@@ -271,17 +311,37 @@ class ExtensionStoreEgress(
     }
 
     /**
-     * SocketFactory creating unconnected direct [Socket] instances bound to
-     * [Proxy.NO_PROXY] so JVM-level `socksProxyHost` settings cannot intercept
-     * store/icon/artifact fetches.
+     * SocketFactory creating direct [Socket] instances bound to [Proxy.NO_PROXY]
+     * that validate the destination [InetAddress] BEFORE calling `super.connect`.
+     * This prevents both JVM `socksProxyHost` interception and pre-connect bypasses
+     * via alternative numeric IPv4 forms (e.g. `2130706433` or `0x7f000001`) that
+     * OkHttp resolves without calling `Dns.lookup`.
      */
-    private object DirectNoProxySocketFactory : SocketFactory() {
-        override fun createSocket(): Socket = Socket(Proxy.NO_PROXY)
+    private inner class DirectGuardedSocketFactory(
+        private val guard: Guard,
+    ) : SocketFactory() {
+        private fun newGuardedSocket(): Socket =
+            object : Socket(Proxy.NO_PROXY) {
+                override fun connect(
+                    endpoint: SocketAddress?,
+                    timeout: Int,
+                ) {
+                    val inetEndpoint = endpoint as? InetSocketAddress ?: guard.refuse("Non-IP socket endpoint refused")
+                    val targetAddress =
+                        inetEndpoint.address
+                            ?: guard.lookup(inetEndpoint.hostString).firstOrNull()
+                            ?: guard.refuse("Unresolved socket endpoint refused")
+                    guard.verifyAddress(targetAddress, "Connect target address refused")
+                    super.connect(InetSocketAddress(targetAddress, inetEndpoint.port), timeout)
+                }
+            }
+
+        override fun createSocket(): Socket = newGuardedSocket()
 
         override fun createSocket(
             host: String,
             port: Int,
-        ): Socket = Socket(Proxy.NO_PROXY).apply { connect(InetSocketAddress(host, port)) }
+        ): Socket = newGuardedSocket().apply { connect(InetSocketAddress(host, port)) }
 
         override fun createSocket(
             host: String,
@@ -289,7 +349,7 @@ class ExtensionStoreEgress(
             localHost: InetAddress,
             localPort: Int,
         ): Socket =
-            Socket(Proxy.NO_PROXY).apply {
+            newGuardedSocket().apply {
                 bind(InetSocketAddress(localHost, localPort))
                 connect(InetSocketAddress(host, port))
             }
@@ -297,7 +357,7 @@ class ExtensionStoreEgress(
         override fun createSocket(
             host: InetAddress,
             port: Int,
-        ): Socket = Socket(Proxy.NO_PROXY).apply { connect(InetSocketAddress(host, port)) }
+        ): Socket = newGuardedSocket().apply { connect(InetSocketAddress(host, port)) }
 
         override fun createSocket(
             address: InetAddress,
@@ -305,7 +365,7 @@ class ExtensionStoreEgress(
             localAddress: InetAddress,
             localPort: Int,
         ): Socket =
-            Socket(Proxy.NO_PROXY).apply {
+            newGuardedSocket().apply {
                 bind(InetSocketAddress(localAddress, localPort))
                 connect(InetSocketAddress(address, port))
             }
@@ -319,9 +379,18 @@ class ExtensionStoreEgress(
         var refusal: String? = null
             private set
 
-        private fun refuse(reason: String): Nothing {
+        fun refuse(reason: String): Nothing {
             refusal = reason
             throw ExtensionStoreEgressRefused(reason)
+        }
+
+        fun verifyAddress(
+            address: InetAddress,
+            reason: String,
+        ) {
+            if (!isAllowedAddress(address)) {
+                refuse(reason)
+            }
         }
 
         override fun lookup(hostname: String): List<InetAddress> {
@@ -339,15 +408,11 @@ class ExtensionStoreEgress(
                 refuse("Indirect route refused")
             }
             val plannedAddress = route.socketAddress.address ?: refuse("Unresolved peer")
-            if (!isAllowedAddress(plannedAddress)) {
-                refuse("Peer address refused")
-            }
+            verifyAddress(plannedAddress, "Peer address refused")
             val connectedAddress =
                 (connection.socket().remoteSocketAddress as? InetSocketAddress)?.address
                     ?: refuse("Unresolved connected socket")
-            if (!isAllowedAddress(connectedAddress)) {
-                refuse("Connected peer address refused")
-            }
+            verifyAddress(connectedAddress, "Connected peer address refused")
             return chain.proceed(chain.request())
         }
     }
@@ -358,6 +423,7 @@ class ExtensionStoreEgress(
         const val MAXIMUM_ICON_BYTES = 10 * 1024 * 1024 // 10 MiB
         const val MAXIMUM_APK_BYTES = 100L * 1024 * 1024 // 100 MiB
         const val MAXIMUM_INDEX_V2_DEPTH = 3
+        const val DEFAULT_OVERALL_TIMEOUT_MILLIS = 120_000L // 2 minutes
 
         val ALLOWED_FILENAMES: Set<String> =
             setOf(
