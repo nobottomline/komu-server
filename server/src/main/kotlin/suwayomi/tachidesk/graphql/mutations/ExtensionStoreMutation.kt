@@ -34,7 +34,9 @@ class ExtensionStoreMutation {
         return future {
             val store = ExtensionStoreService.fetch(indexUrl)
 
-            ExtensionStoreService.upsert(store)
+            if (!ExtensionStoreService.addIfAbsent(store)) {
+                throw IllegalArgumentException("Extension store is already registered")
+            }
             ExtensionStoreService.syncDbToPrefs()
             val row =
                 transaction {

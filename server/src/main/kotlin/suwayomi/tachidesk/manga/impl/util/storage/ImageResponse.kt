@@ -20,6 +20,17 @@ object ImageResponse {
 
     private val knownExtensions = ImageUtil.ImageType.entries.map { it.extension } + listOf("jpeg", "tmp")
 
+    private fun matchesExactBaseName(
+        file: File,
+        baseName: String,
+    ): Boolean {
+        if (!file.isFile) return false
+        val target = "$baseName."
+        if (!file.name.startsWith(target)) return false
+        val suffix = file.name.substring(target.length)
+        return suffix.isNotEmpty() && !suffix.contains('.')
+    }
+
     /** find file with name when file extension is not known */
     fun findFileNameStartingWith(
         directoryPath: String,
@@ -30,9 +41,8 @@ object ImageResponse {
             return "$directoryPath/$fileName.$it"
         }
 
-        val target = "$fileName."
         File(directoryPath).listFiles().orEmpty().forEach { file ->
-            if (file.isFile && file.name.startsWith(target)) {
+            if (matchesExactBaseName(file, fileName)) {
                 return "$directoryPath/${file.name}"
             }
         }
@@ -128,10 +138,10 @@ object ImageResponse {
         saveDir: String,
         fileName: String,
     ) {
-        // Delete all matching cached files (including leftover .tmp or older extensions)
-        val target = "$fileName."
+        // Delete all matching cached files for this exact base name (leaving sibling packages like
+        // `<pkgName>.extra.png` untouched).
         File(saveDir).listFiles().orEmpty().forEach { file ->
-            if (file.isFile && file.name.startsWith(target)) {
+            if (matchesExactBaseName(file, fileName)) {
                 file.delete()
             }
         }

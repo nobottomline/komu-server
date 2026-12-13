@@ -235,6 +235,7 @@ object BackupMangaHandler {
                     MangaTable
                         .selectAll()
                         .where { (MangaTable.url eq manga.url) and (MangaTable.sourceReference eq manga.source) }
+                        .forUpdate()
                         .firstOrNull()
                 val restoreMode = if (dbManga != null) RestoreMode.EXISTING else RestoreMode.NEW
                 // a newer local copy wins the next upload; categories and tracking are part of the manga's version
@@ -290,7 +291,9 @@ object BackupMangaHandler {
                             it[description] = manga.description ?: dbManga[description]
                             it[genre] = manga.genre.ifEmpty { null }?.joinToString() ?: dbManga[genre]
                             it[status] = manga.status
-                            it[thumbnail_url] = manga.thumbnailUrl ?: dbManga[thumbnail_url]
+                            if (manga.thumbnailUrl != null) {
+                                it[thumbnail_url] = manga.thumbnailUrl
+                            }
                             if (coverChanged) {
                                 it[MangaTable.thumbnailUrlLastFetched] = Clock.System.now().epochSeconds
                             }

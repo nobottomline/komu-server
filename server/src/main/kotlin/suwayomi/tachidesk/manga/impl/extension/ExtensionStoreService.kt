@@ -325,12 +325,16 @@ object ExtensionStoreService {
         toAdd.forEach { url ->
             try {
                 val store = fetch(url)
+                val inserted = addIfAbsent(store)
                 if (store.indexUrl != url) {
-                    remove(url)
+                    if (inserted) {
+                        remove(url)
+                    }
                     needsPrefUpdate = true
                     toRemove -= store.indexUrl
+                } else if (!inserted) {
+                    needsPrefUpdate = true
                 }
-                upsert(store)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 logger.warn(e) { "Failed to sync preference store '$url' to database" }

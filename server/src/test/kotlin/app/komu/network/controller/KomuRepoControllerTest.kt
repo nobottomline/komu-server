@@ -137,15 +137,21 @@ class KomuRepoControllerTest : ApplicationTest() {
     }
 
     @Test
-    fun `DELETE removes store by exact URL or github raw alias without remote calls`() {
+    fun `DELETE removes store locally without network refresh even when another store is unreachable`() {
         val rawUrl = "https://github.com/keiyoushi/extensions/raw/repo/index.pb"
         val rawUserAlias = "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.pb"
+        val unreachableStore = "https://unreachable.invalid/store/index.pb"
         createdUrls.add(rawUrl)
+        createdUrls.add(unreachableStore)
 
         assertEquals(HttpStatus.CREATED, KomuRepoController.addRepo(rawUrl, fetchStore = { fakeStore(it) }, onAdded = {}).status)
-        val removed = KomuRepoController.removeRepo(rawUserAlias, onRemoved = {})
+        assertEquals(HttpStatus.CREATED, KomuRepoController.addRepo(unreachableStore, fetchStore = { fakeStore(it) }, onAdded = {}).status)
+
+        // Default removeRepo must not wait on or contact unreachableStore.
+        val removed = KomuRepoController.removeRepo(rawUserAlias)
         assertEquals(HttpStatus.OK, removed.status)
         assertFalse(rawUrl in (removed.stores ?: emptyList()))
+        assertTrue(unreachableStore in (removed.stores ?: emptyList()))
         assertFalse(ExtensionStoreService.hasMatchingStore(rawUrl))
     }
 

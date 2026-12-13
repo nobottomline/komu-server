@@ -62,7 +62,9 @@ object KomuRepoController {
             try {
                 egress.validateSubmittedStoreUrl(requestedUrl).toString()
             } catch (error: ExtensionStoreEgressRefused) {
-                logger.warn { "Rejected extension store URL '$requestedUrl': ${error.message}" }
+                logger.warn {
+                    "Rejected extension store URL (host=${ExtensionStoreEgress.sanitizedHostForLog(requestedUrl)}): ${error.message}"
+                }
                 return AddRepoOutcome(HttpStatus.BAD_REQUEST, error = "invalid extension store URL")
             }
 
@@ -91,16 +93,17 @@ object KomuRepoController {
 
     internal fun removeRepo(
         requestedUrl: String?,
-        onRemoved: () -> Unit = { refreshExtensions("post-remove") },
+        onRemoved: () -> Unit = {},
     ): AddRepoOutcome {
         if (requestedUrl.isNullOrBlank()) {
             return AddRepoOutcome(HttpStatus.BAD_REQUEST, error = "url required")
         }
+        // Local removal and preference sync only; never block DELETE on remote store refreshes.
         ExtensionStoreService.removeMatching(requestedUrl)
         ExtensionStoreService.syncDbToPrefs()
         onRemoved()
 
-        logger.info { "Removed extension store: $requestedUrl" }
+        logger.info { "Removed extension store (host=${ExtensionStoreEgress.sanitizedHostForLog(requestedUrl)})" }
         return AddRepoOutcome(HttpStatus.OK, stores = serverConfig.extensionStores.value)
     }
 

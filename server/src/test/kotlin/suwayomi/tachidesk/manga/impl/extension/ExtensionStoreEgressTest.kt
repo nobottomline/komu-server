@@ -146,4 +146,58 @@ class ExtensionStoreEgressTest {
             ExtensionStoreEgress.siblingLegacyIndexUrl("https://example.org/MyRepo/Main/repo.json"),
         )
     }
+
+    @Test
+    fun `normalizes github aliases with nested subdirectories and redacts sensitive log fields`() {
+        val subRaw = "https://github.com/Org/Repo/raw/main/catalogue/v2/index.pb"
+        val subRefs = "https://github.com/Org/Repo/raw/refs/heads/main/catalogue/v2/index.pb"
+        val subRawUser = "https://raw.githubusercontent.com/org/repo/main/catalogue/v2/index.pb"
+        assertEquals(subRawUser, ExtensionStoreEgress.canonicalKey(subRaw))
+        assertEquals(subRawUser, ExtensionStoreEgress.canonicalKey(subRefs))
+        assertEquals(subRawUser, ExtensionStoreEgress.canonicalKey(subRawUser))
+
+        assertEquals(
+            "https://example.org",
+            ExtensionStoreEgress.sanitizedHostForLog("https://user:secret@example.org/private/index.pb?token=abc#frag"),
+        )
+    }
+
+    @Test
+    fun `dedicated client never invokes caller application interceptors and enforces bounds on icon and apk downloads`() =
+        runBlocking {
+            var callerInterceptorInvoked = false
+            val referenceClient =
+                OkHttpClient
+                    .Builder()
+                    .addInterceptor { chain ->
+                        callerInterceptorInvoked = true
+                        chain.proceed(chain.request())
+                    }.build()
+            val permissive = ExtensionStoreEgress(requireHttps = false, isAllowedAddress = { true }, maximumBytes = 64)
+
+            assertEquals("ok", permissive.getBytes(referenceClient, "${base()}/ok").decodeToString())
+            assertEquals(false, callerInterceptorInvoked, "egress must use a dedicated client without caller interceptors")
+
+            permissive.getBoundedResponse(referenceClient, "${base()}/ok", maxBytes = 64).use { resp ->
+                assertEquals(200, resp.code)
+                assertEquals("ok", resp.body.string())
+            }
+            assertFailsWith<ExtensionStoreEgressRefused> {
+                permissive.getBoundedResponse(referenceClient, "${base()}/too-big", maxBytes = 64)
+            }
+
+            val dest = java.nio.file.Files.createTempFile("egress-apk-", ".apk")
+            val oversizeDest = dest.resolveSibling("egress-oversize-${System.nanoTime()}.apk")
+            try {
+                permissive.downloadToFile(referenceClient, "${base()}/ok", dest, maxBytes = 64)
+                assertEquals("ok", java.nio.file.Files.readString(dest))
+                assertFailsWith<ExtensionStoreEgressRefused> {
+                    permissive.downloadToFile(referenceClient, "${base()}/too-big", oversizeDest, maxBytes = 64)
+                }
+                assertEquals(false, java.nio.file.Files.exists(oversizeDest), "oversized artifact must not be left behind")
+            } finally {
+                java.nio.file.Files.deleteIfExists(dest)
+                java.nio.file.Files.deleteIfExists(oversizeDest)
+            }
+        }
 }

@@ -780,18 +780,7 @@ object Extension {
         url: String,
         savePath: Path,
     ) {
-        val response =
-            network.client
-                .newCall(
-                    GET(url, cache = CacheControl.FORCE_NETWORK),
-                ).await()
-
-        savePath.createParentDirectories()
-        response.body.byteStream().use {
-            savePath.outputStream().buffered().use { out ->
-                it.copyTo(out)
-            }
-        }
+        ExtensionStoreService.egress.downloadToFile(network.client, url, savePath)
     }
 
     fun uninstallExtension(pkgName: String) {
@@ -902,10 +891,7 @@ object Extension {
             transaction { ExtensionTable.selectAll().where { ExtensionTable.pkgName eq pkgName }.first() }[ExtensionTable.iconUrl]
 
         return getImageResponse(cacheSaveDir, pkgName) {
-            network.client
-                .newCall(
-                    GET(iconUrl, cache = CacheControl.FORCE_NETWORK),
-                ).await()
+            ExtensionStoreService.egress.getBoundedResponse(network.client, iconUrl)
         }
     }
 

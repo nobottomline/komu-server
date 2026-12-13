@@ -88,4 +88,21 @@ class ImageResponseLookupTest {
         assertFalse(tmp.exists())
         assertTrue(other.exists())
     }
+
+    @Test
+    fun packageBaseNameLookupAndClearDoNotTouchSiblingPackageIcons() {
+        val targetPng = file("org.example.reader.png")
+        val targetTmp = file("org.example.reader.tmp")
+        val sibling = file("org.example.reader.extra.png")
+
+        assertEquals("$dir/org.example.reader.png", ImageResponse.findFileNameStartingWith(dir, "org.example.reader"))
+        assertEquals("$dir/org.example.reader.extra.png", ImageResponse.findFileNameStartingWith(dir, "org.example.reader.extra"))
+
+        ImageResponse.clearCachedImage(dir, "org.example.reader")
+
+        assertFalse(targetPng.exists())
+        assertFalse(targetTmp.exists())
+        assertTrue(sibling.exists(), "sibling package icon must remain untouched")
+        assertNull(ImageResponse.findFileNameStartingWith(dir, "org.example.reader"))
+    }
 }

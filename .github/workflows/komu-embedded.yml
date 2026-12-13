@@ -32,7 +32,7 @@ jobs:
       - name: Pin archive epoch
         run: echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
       - name: Test and verify embedded artifact
-        run: ./gradlew :server:test :server:verifyEmbeddedJava17Artifact --console=plain
+        run: ./gradlew :server:test :server:verifyEmbeddedJava17Artifact :server:verifyEmbeddedSlimJava17Artifact :server:verifyEmbeddedSlimPackaging --console=plain
       - uses: actions/upload-artifact@v7
         if: always()
         with:
