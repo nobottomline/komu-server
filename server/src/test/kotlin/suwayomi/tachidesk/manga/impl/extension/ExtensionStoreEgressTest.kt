@@ -1,6 +1,7 @@
 package suwayomi.tachidesk.manga.impl.extension
 
 import com.sun.net.httpserver.HttpServer
+import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
 import kotlinx.coroutines.runBlocking
 import okhttp3.Cookie
@@ -54,6 +55,12 @@ class ExtensionStoreEgressTest {
                 val ua = ex.requestHeaders.getFirst("User-Agent").orEmpty()
                 val body = "cookie=$cookie|ua=$ua".toByteArray()
                 ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            createContext("/cf-challenge") { ex ->
+                ex.responseHeaders.add("Server", "cloudflare")
+                val body = "challenge".toByteArray()
+                ex.sendResponseHeaders(403, body.size.toLong())
                 ex.responseBody.use { it.write(body) }
             }
             start()
@@ -258,7 +265,7 @@ class ExtensionStoreEgressTest {
         }
 
     @Test
-    fun `preserves cookie jar and user agent for Cloudflare clearance while skipping custom interceptors`() {
+    fun `preserves cookie jar and user agent while never delegating to CloudflareInterceptor`() {
         runBlocking {
             val jar =
                 object : CookieJar {
@@ -282,10 +289,22 @@ class ExtensionStoreEgressTest {
                     .Builder()
                     .cookieJar(jar)
                     .addInterceptor(UserAgentInterceptor { "KomuTestUA/1.0" })
+                    .addInterceptor(CloudflareInterceptor(setUserAgent = {}))
                     .build()
             val permissive = ExtensionStoreEgress(requireHttps = false, isAllowedAddress = { true }, maximumBytes = 256)
             val echoed = permissive.getBytes(referenceClient, "${base()}/echo-headers").decodeToString()
             assertEquals("cookie=cf_clearance=token-123|ua=KomuTestUA/1.0", echoed)
+
+            // Cloudflare 403 must surface as HTTP error 403 directly, never delegating to FlareSolverr.
+            val err =
+                assertFailsWith<java.io.IOException> {
+                    permissive.getBytes(referenceClient, "${base()}/cf-challenge")
+                }
+            assertEquals("HTTP error 403", err.message)
+
+            // Sanitized error summary must never echo raw decoder payload URLs.
+            val fakeDecoderError = IllegalArgumentException("Unexpected JSON at https://secret.example/path?token=123")
+            assertEquals("IllegalArgumentException", ExtensionStoreEgress.sanitizedErrorSummary(fakeDecoderError))
         }
     }
 }

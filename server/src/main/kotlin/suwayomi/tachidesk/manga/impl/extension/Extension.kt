@@ -108,12 +108,29 @@ object Extension {
 
     suspend fun installExtension(pkgName: String): String = installPublishedExtension(pkgName, PublishedInstallOperation.INSTALL)
 
+    internal data class RequiredStoreRegistration(
+        val id: Int,
+        val indexUrl: String,
+        val signingKey: String,
+    )
+
+    private fun isRegistrationStillActive(required: RequiredStoreRegistration): Boolean =
+        suwayomi.tachidesk.manga.model.table.ExtensionStoreTable
+            .selectAll()
+            .where { suwayomi.tachidesk.manga.model.table.ExtensionStoreTable.id eq required.id }
+            .singleOrNull()
+            ?.let { row ->
+                row[suwayomi.tachidesk.manga.model.table.ExtensionStoreTable.indexUrl] == required.indexUrl &&
+                    row[suwayomi.tachidesk.manga.model.table.ExtensionStoreTable.signingKey]
+                        .equals(required.signingKey, ignoreCase = true)
+            } == true
+
     private suspend fun installPublishedExtension(
         pkgName: String,
         operation: PublishedInstallOperation,
     ): String {
         logger.debug { "Installing $pkgName" }
-        val (extension, storeRegistered) =
+        val (extension, storeRegistration) =
             transaction {
                 val row =
                     ExtensionTable
@@ -123,15 +140,23 @@ object Extension {
                             ExtensionTable.isInstalled,
                             ExtensionTable.storeIndexUrl,
                         ).where { ExtensionTable.pkgName eq pkgName }
-                        .firstOrNull() ?: return@transaction null to false
+                        .firstOrNull() ?: return@transaction null to null
                 val storeUrl = row[ExtensionTable.storeIndexUrl]
-                val registered =
-                    storeUrl != null &&
+                val registration =
+                    storeUrl?.let { url ->
                         suwayomi.tachidesk.manga.model.table.ExtensionStoreTable
                             .selectAll()
-                            .where { suwayomi.tachidesk.manga.model.table.ExtensionStoreTable.indexUrl eq storeUrl }
-                            .any()
-                row to registered
+                            .where { suwayomi.tachidesk.manga.model.table.ExtensionStoreTable.indexUrl eq url }
+                            .singleOrNull()
+                            ?.let { storeRow ->
+                                RequiredStoreRegistration(
+                                    id = storeRow[suwayomi.tachidesk.manga.model.table.ExtensionStoreTable.id].value,
+                                    indexUrl = storeRow[suwayomi.tachidesk.manga.model.table.ExtensionStoreTable.indexUrl],
+                                    signingKey = storeRow[suwayomi.tachidesk.manga.model.table.ExtensionStoreTable.signingKey],
+                                )
+                            }
+                    }
+                row to registration
             }
         if (extension == null) {
             throw NoSuchElementException("Could not find extension for $pkgName")
@@ -149,14 +174,13 @@ object Extension {
             }
 
             ExtensionInstallArtifactPolicy.Kind.APK -> {
-                val requiredStoreUrl = extension[ExtensionTable.storeIndexUrl]
-                check(storeRegistered && requiredStoreUrl != null) {
+                check(storeRegistration != null) {
                     "Extension store for $pkgName is no longer registered"
                 }
                 installExtension(
                     forceReinstall = operation.forceReinstall,
                     origin = InstallOrigin.PUBLISHED_STORE,
-                    requiredStoreIndexUrl = requiredStoreUrl,
+                    requiredStoreRegistration = storeRegistration,
                 ) {
                     val apk = fetchExtensionFile(selectedArtifact.url)
                     try {
@@ -348,7 +372,7 @@ object Extension {
     internal suspend fun installExtension(
         forceReinstall: Boolean = false,
         origin: InstallOrigin = InstallOrigin.PUBLISHED_STORE,
-        requiredStoreIndexUrl: String? = null,
+        requiredStoreRegistration: RequiredStoreRegistration? = null,
         fetchPackage: suspend () -> ExtensionPackage,
     ): String =
         installMutex.withLock {
@@ -357,17 +381,13 @@ object Extension {
                 val metadata = extPackage.metadata
                 val pkgName = metadata.packageName
 
-                if (requiredStoreIndexUrl != null) {
+                if (requiredStoreRegistration != null) {
                     val stillRegistered =
                         transaction {
-                            suwayomi.tachidesk.manga.model.table.ExtensionStoreTable
-                                .selectAll()
-                                .where {
-                                    suwayomi.tachidesk.manga.model.table.ExtensionStoreTable.indexUrl eq requiredStoreIndexUrl
-                                }.any()
+                            isRegistrationStillActive(requiredStoreRegistration)
                         }
                     check(stillRegistered) {
-                        "Extension store for $pkgName is no longer registered"
+                        "Extension store registration for $pkgName has changed or been removed"
                     }
                 }
 
@@ -503,7 +523,7 @@ object Extension {
                                 contentWarning = contentWarning,
                                 origin = origin,
                                 activationMarkerKey = markerKey,
-                                requiredStoreIndexUrl = requiredStoreIndexUrl,
+                                requiredStoreRegistration = requiredStoreRegistration,
                             )
                         },
                         isCommitMarkerPresent = ::isActivationMarkerPresent,
@@ -561,7 +581,7 @@ object Extension {
         contentWarning: Int,
         origin: InstallOrigin,
         activationMarkerKey: String,
-        requiredStoreIndexUrl: String? = null,
+        requiredStoreRegistration: RequiredStoreRegistration? = null,
     ) {
         val langs = sources.map { it.lang }.toSet()
         val extensionLang =
@@ -584,15 +604,9 @@ object Extension {
         // update extension info (serialized with store mutations when activating a published store APK)
         val commitBlock: () -> Unit = {
             transaction {
-                if (requiredStoreIndexUrl != null) {
-                    val stillRegistered =
-                        suwayomi.tachidesk.manga.model.table.ExtensionStoreTable
-                            .selectAll()
-                            .where {
-                                suwayomi.tachidesk.manga.model.table.ExtensionStoreTable.indexUrl eq requiredStoreIndexUrl
-                            }.any()
-                    check(stillRegistered) {
-                        "Extension store for $pkgName is no longer registered"
+                if (requiredStoreRegistration != null) {
+                    check(isRegistrationStillActive(requiredStoreRegistration)) {
+                        "Extension store registration for $pkgName has changed or been removed"
                     }
                 }
                 if (ExtensionTable.selectAll().where { ExtensionTable.pkgName eq pkgName }.firstOrNull() == null) {
@@ -655,7 +669,7 @@ object Extension {
                 }
             }
         }
-        if (requiredStoreIndexUrl != null) {
+        if (requiredStoreRegistration != null) {
             ExtensionStoreArtifactLedger.withMutationLock(commitBlock)
         } else {
             commitBlock()

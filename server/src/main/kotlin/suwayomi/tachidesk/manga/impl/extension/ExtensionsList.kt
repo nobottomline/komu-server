@@ -56,8 +56,9 @@ object ExtensionsList {
                 allExtensions.addAll(extensions)
                 refreshedStores.add(store)
             } catch (e: Exception) {
-                logger.warn(e) {
-                    "Failed to fetch extensions for store (host=${ExtensionStoreEgress.sanitizedHostForLog(store.indexUrl)})"
+                logger.warn {
+                    "Failed to fetch extensions for store (host=${ExtensionStoreEgress.sanitizedHostForLog(store.indexUrl)}, " +
+                        "reason=${ExtensionStoreEgress.sanitizedErrorSummary(e)})"
                 }
             }
         }
@@ -317,12 +318,36 @@ object ExtensionsList {
                     }
                 }
 
+                val configuredStoreUrlsForCleanup by lazy {
+                    ExtensionStoreTable.selectAll().mapTo(mutableSetOf()) {
+                        it[ExtensionStoreTable.indexUrl]
+                    }
+                }
+
                 // deal with obsolete extensions
                 if (pinnedExtensionsMissingFromStores.isNotEmpty()) {
                     pinnedExtensionsMissingFromStores.forEach(updateMap::remove)
-                    ExtensionTable.update({ ExtensionTable.pkgName inList pinnedExtensionsMissingFromStores }) {
-                        it[hasUpdate] = false
-                        it[isObsolete] = false
+                    val pinnedFromRemovedStores =
+                        pinnedExtensionsMissingFromStores.filter { pkg ->
+                            val storeUrl = installedExtensions[pkg]?.get(ExtensionTable.storeIndexUrl)
+                            storeUrl != null && storeUrl !in configuredStoreUrlsForCleanup
+                        }
+                    val pinnedFromActiveStores = pinnedExtensionsMissingFromStores - pinnedFromRemovedStores.toSet()
+                    if (pinnedFromActiveStores.isNotEmpty()) {
+                        ExtensionTable.update({ ExtensionTable.pkgName inList pinnedFromActiveStores }) {
+                            it[hasUpdate] = false
+                            it[isObsolete] = false
+                        }
+                    }
+                    if (pinnedFromRemovedStores.isNotEmpty()) {
+                        ExtensionTable.update({ ExtensionTable.pkgName inList pinnedFromRemovedStores }) {
+                            it[hasUpdate] = false
+                            it[isObsolete] = false
+                            it[repo] = null
+                            it[storeIndexUrl] = null
+                            it[apkUrl] = null
+                            it[jarUrl] = null
+                        }
                     }
                 }
 
@@ -335,14 +360,10 @@ object ExtensionsList {
                 val obsoleteExtensions = extensionsToRemove[true].orEmpty()
                 if (obsoleteExtensions.isNotEmpty()) {
                     obsoleteExtensions.forEach(updateMap::remove)
-                    val configuredStoreUrls =
-                        ExtensionStoreTable.selectAll().mapTo(mutableSetOf()) {
-                            it[ExtensionStoreTable.indexUrl]
-                        }
                     val obsoleteFromRemovedStores =
                         obsoleteExtensions.filter { pkg ->
                             val storeUrl = installedExtensions[pkg]?.get(ExtensionTable.storeIndexUrl)
-                            storeUrl != null && storeUrl !in configuredStoreUrls
+                            storeUrl != null && storeUrl !in configuredStoreUrlsForCleanup
                         }
                     val obsoleteFromActiveStores = obsoleteExtensions - obsoleteFromRemovedStores.toSet()
                     if (obsoleteFromActiveStores.isNotEmpty()) {
@@ -355,6 +376,7 @@ object ExtensionsList {
                         ExtensionTable.update({ ExtensionTable.pkgName inList obsoleteFromRemovedStores }) {
                             it[hasUpdate] = false
                             it[isObsolete] = true
+                            it[repo] = null
                             it[storeIndexUrl] = null
                             it[apkUrl] = null
                             it[jarUrl] = null

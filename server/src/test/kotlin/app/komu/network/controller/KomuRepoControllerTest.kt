@@ -208,6 +208,7 @@ class KomuRepoControllerTest : ApplicationTest() {
         val storeUrl = "https://github.com/keiyoushi/extensions/raw/repo/index.pb"
         val uninstalledPkg = "eu.kanade.tachiyomi.extension.test.uninstalled"
         val installedPkg = "eu.kanade.tachiyomi.extension.test.installed"
+        val pinnedPkg = "eu.kanade.tachiyomi.extension.test.pinned"
         createdUrls.add(storeUrl)
 
         assertEquals(HttpStatus.CREATED, KomuRepoController.addRepo(storeUrl, fetchStore = { fakeStore(it) }, onAdded = {}).status)
@@ -222,6 +223,7 @@ class KomuRepoControllerTest : ApplicationTest() {
                     it[lang] = "en"
                     it[isInstalled] = false
                     it[hasUpdate] = false
+                    it[repo] = storeUrl
                     it[storeIndexUrl] = storeUrl
                     it[apkUrl] = "https://example.org/uninstalled.apk"
                 }
@@ -234,8 +236,24 @@ class KomuRepoControllerTest : ApplicationTest() {
                     it[lang] = "en"
                     it[isInstalled] = true
                     it[hasUpdate] = true
+                    it[repo] = storeUrl
                     it[storeIndexUrl] = storeUrl
                     it[apkUrl] = "https://example.org/installed.apk"
+                }
+                ExtensionTable.insert {
+                    it[pkgName] = pinnedPkg
+                    it[name] = "Pinned Ext"
+                    it[versionName] = "1.6.1"
+                    it[versionCode] = 1
+                    it[extensionLib] = "1.6"
+                    it[lang] = "en"
+                    it[isInstalled] = true
+                    it[isCustomPinned] = true
+                    it[hasUpdate] = false
+                    it[repo] = storeUrl
+                    it[storeIndexUrl] = storeUrl
+                    it[apkUrl] = "https://example.org/pinned.apk"
+                    it[jarUrl] = "https://example.org/pinned.jar"
                 }
             }
 
@@ -252,13 +270,27 @@ class KomuRepoControllerTest : ApplicationTest() {
                     ExtensionTable.selectAll().where { ExtensionTable.pkgName eq installedPkg }.single()
                 }
             assertTrue(installedRow[ExtensionTable.isInstalled])
+            assertEquals(null, installedRow[ExtensionTable.repo])
             assertEquals(null, installedRow[ExtensionTable.storeIndexUrl])
             assertEquals(null, installedRow[ExtensionTable.apkUrl])
             assertFalse(installedRow[ExtensionTable.hasUpdate])
+
+            val pinnedRow =
+                transaction {
+                    ExtensionTable.selectAll().where { ExtensionTable.pkgName eq pinnedPkg }.single()
+                }
+            assertTrue(pinnedRow[ExtensionTable.isInstalled])
+            assertTrue(pinnedRow[ExtensionTable.isCustomPinned])
+            assertFalse(pinnedRow[ExtensionTable.isObsolete])
+            assertEquals(null, pinnedRow[ExtensionTable.repo])
+            assertEquals(null, pinnedRow[ExtensionTable.storeIndexUrl])
+            assertEquals(null, pinnedRow[ExtensionTable.apkUrl])
+            assertEquals(null, pinnedRow[ExtensionTable.jarUrl])
         } finally {
             transaction {
                 ExtensionTable.deleteWhere { ExtensionTable.pkgName eq uninstalledPkg }
                 ExtensionTable.deleteWhere { ExtensionTable.pkgName eq installedPkg }
+                ExtensionTable.deleteWhere { ExtensionTable.pkgName eq pinnedPkg }
             }
         }
     }
@@ -369,6 +401,10 @@ class KomuRepoControllerTest : ApplicationTest() {
             val enteredFetch = CountDownLatch(1)
             val allowFetchReply = CountDownLatch(1)
             lateinit var canonicalIndexUrl: String
+            val v2IndexJson =
+                requireNotNull(
+                    KomuRepoControllerTest::class.java.getResourceAsStream("/extension-store/keiyoushi-index-v2-20261109.json"),
+                ).use { it.readBytes() }
             val httpServer =
                 HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0).apply {
                     createContext("/repo.json") { ex ->
@@ -381,11 +417,8 @@ class KomuRepoControllerTest : ApplicationTest() {
                         ex.responseBody.use { it.write(body) }
                     }
                     createContext("/v2/index.json") { ex ->
-                        val body =
-                            """{"name":"Race Store","signing_key":"deadbeef","contact":{"website":"https://example.org"}}"""
-                                .toByteArray()
-                        ex.sendResponseHeaders(200, body.size.toLong())
-                        ex.responseBody.use { it.write(body) }
+                        ex.sendResponseHeaders(200, v2IndexJson.size.toLong())
+                        ex.responseBody.use { it.write(v2IndexJson) }
                     }
                     start()
                 }
@@ -484,12 +517,26 @@ class KomuRepoControllerTest : ApplicationTest() {
     }
 
     @Test
-    fun `DELETE completing during APK download prevents activation and deletes temp file`() {
+    fun `DELETE or delete-and-readd during APK download prevents stale activation and deletes temp file`() {
         runBlocking {
             val storeUrl = "https://store-race.example.org/index.pb"
             val pkgName = "eu.kanade.tachiyomi.extension.test.deletedmidinstall"
             createdUrls.add(storeUrl)
             assertEquals(HttpStatus.CREATED, KomuRepoController.addRepo(storeUrl, fetchStore = { fakeStore(it) }, onAdded = {}).status)
+
+            val initialReg =
+                transaction {
+                    val row =
+                        ExtensionStoreTable
+                            .selectAll()
+                            .where { ExtensionStoreTable.indexUrl eq storeUrl }
+                            .single()
+                    Extension.RequiredStoreRegistration(
+                        id = row[ExtensionStoreTable.id].value,
+                        indexUrl = row[ExtensionStoreTable.indexUrl],
+                        signingKey = row[ExtensionStoreTable.signingKey],
+                    )
+                }
 
             val tempArtifact = Files.createTempFile("mid-delete-", ".jar")
             try {
@@ -512,10 +559,14 @@ class KomuRepoControllerTest : ApplicationTest() {
                     Extension.installExtension(
                         forceReinstall = false,
                         origin = Extension.InstallOrigin.PUBLISHED_STORE,
-                        requiredStoreIndexUrl = storeUrl,
+                        requiredStoreRegistration = initialReg,
                     ) {
-                        // Store is deleted while the artifact fetch is in progress.
+                        // Store is deleted AND re-added at the same URL while the download runs (new registration ID).
                         assertEquals(HttpStatus.OK, KomuRepoController.removeRepo(storeUrl).status)
+                        assertEquals(
+                            HttpStatus.CREATED,
+                            KomuRepoController.addRepo(storeUrl, fetchStore = { fakeStore(it) }, onAdded = {}).status,
+                        )
                         Extension.ExtensionPackage.Jar(tempArtifact, manifest)
                     }
                 }
@@ -530,6 +581,60 @@ class KomuRepoControllerTest : ApplicationTest() {
                 transaction {
                     ExtensionTable.deleteWhere { ExtensionTable.pkgName eq pkgName }
                 }
+            }
+        }
+    }
+
+    @Test
+    fun `DELETE of store A does not wipe pending store B still syncing from preferences`() {
+        runBlocking {
+            val enteredFetchB = CountDownLatch(1)
+            val allowFetchBReply = CountDownLatch(1)
+            val storeBJson =
+                requireNotNull(
+                    KomuRepoControllerTest::class.java.getResourceAsStream("/extension-store/keiyoushi-index-v2-20261109.json"),
+                ).use { it.readBytes() }
+            val httpServer =
+                HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0).apply {
+                    createContext("/store-b/index.json") { ex ->
+                        enteredFetchB.countDown()
+                        allowFetchBReply.await(5, TimeUnit.SECONDS)
+                        ex.sendResponseHeaders(200, storeBJson.size.toLong())
+                        ex.responseBody.use { it.write(storeBJson) }
+                    }
+                    start()
+                }
+            val originalEgress = ExtensionStoreService.egress
+            val storeAUrl = "https://store-a-pending.example.org/index.pb"
+            val storeBUrl = "http://127.0.0.1:${httpServer.address.port}/store-b/index.json"
+            createdUrls.addAll(listOf(storeAUrl, storeBUrl))
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                ExtensionStoreService.egress = ExtensionStoreEgress(requireHttps = false, isAllowedAddress = { true })
+                assertEquals(HttpStatus.CREATED, KomuRepoController.addRepo(storeAUrl, fetchStore = { fakeStore(it) }, onAdded = {}).status)
+                // Add store B to prefs (not yet in DB) and kick off syncPrefsToDb.
+                serverConfig.extensionStores.value = listOf(storeAUrl, storeBUrl)
+
+                val syncFuture = executor.submit<Unit> { runBlocking { ExtensionStoreService.syncPrefsToDb() } }
+                assertTrue(enteredFetchB.await(5, TimeUnit.SECONDS))
+
+                // Delete store A while store B is still being fetched by syncPrefsToDb.
+                assertEquals(HttpStatus.OK, KomuRepoController.removeRepo(storeAUrl).status)
+                assertTrue(storeBUrl in serverConfig.extensionStores.value, "deleting store A must preserve pending store B in prefs")
+
+                allowFetchBReply.countDown()
+                syncFuture.get(10, TimeUnit.SECONDS)
+
+                val stored =
+                    transaction {
+                        ExtensionStoreTable.selectAll().map { it[ExtensionStoreTable.indexUrl] }
+                    }
+                assertFalse(storeAUrl in stored)
+                assertTrue(storeBUrl in stored, "pending store B must commit cleanly after unrelated DELETE of store A")
+            } finally {
+                ExtensionStoreService.egress = originalEgress
+                executor.shutdownNow()
+                httpServer.stop(0)
             }
         }
     }

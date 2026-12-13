@@ -103,7 +103,10 @@ object ExtensionStoreService {
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            logger.error(e) { "Failed to fetch extension store (host=${ExtensionStoreEgress.sanitizedHostForLog(indexUrl)})" }
+            logger.error {
+                "Failed to fetch extension store (host=${ExtensionStoreEgress.sanitizedHostForLog(indexUrl)}, " +
+                    "reason=${ExtensionStoreEgress.sanitizedErrorSummary(e)})"
+            }
             throw e
         }
     }
@@ -209,7 +212,14 @@ object ExtensionStoreService {
     fun removeAndSyncPrefs(indexUrl: String): Int =
         ExtensionStoreArtifactLedger.withMutationLock {
             val deleted = remove(indexUrl)
-            syncDbToPrefs()
+            val trimmed = indexUrl.trim()
+            val targetKey = ExtensionStoreEgress.canonicalKey(trimmed)
+            // Remove only the deleted store (and its canonical aliases) from preferences so
+            // unrelated stores currently being fetched by syncPrefsToDb() are never dropped.
+            serverConfig.extensionStores.value =
+                serverConfig.extensionStores.value.filterNot { prefUrl ->
+                    prefUrl == trimmed || ExtensionStoreEgress.canonicalKey(prefUrl) == targetKey
+                }
             deleted
         }
 
@@ -248,7 +258,14 @@ object ExtensionStoreService {
     fun removeMatchingAndSyncPrefs(url: String): Int =
         ExtensionStoreArtifactLedger.withMutationLock {
             val deleted = removeMatching(url)
-            syncDbToPrefs()
+            val trimmed = url.trim()
+            val targetKey = ExtensionStoreEgress.canonicalKey(trimmed)
+            // Remove only matching entries from preferences so unrelated stores still syncing
+            // from preferences into the database are preserved.
+            serverConfig.extensionStores.value =
+                serverConfig.extensionStores.value.filterNot { prefUrl ->
+                    prefUrl == trimmed || ExtensionStoreEgress.canonicalKey(prefUrl) == targetKey
+                }
             deleted
         }
 
@@ -311,8 +328,9 @@ object ExtensionStoreService {
                     store
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                    logger.warn(e) {
-                        "Failed to fetch extension store '$oldName' (host=${ExtensionStoreEgress.sanitizedHostForLog(oldIndexUrl)})"
+                    logger.warn {
+                        "Failed to fetch extension store '$oldName' (host=${ExtensionStoreEgress.sanitizedHostForLog(oldIndexUrl)}, " +
+                            "reason=${ExtensionStoreEgress.sanitizedErrorSummary(e)})"
                     }
                     null
                 }
@@ -396,8 +414,9 @@ object ExtensionStoreService {
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                logger.warn(e) {
-                    "Failed to sync preference store (host=${ExtensionStoreEgress.sanitizedHostForLog(url)}) to database"
+                logger.warn {
+                    "Failed to sync preference store (host=${ExtensionStoreEgress.sanitizedHostForLog(url)}, " +
+                        "reason=${ExtensionStoreEgress.sanitizedErrorSummary(e)}) to database"
                 }
             }
         }

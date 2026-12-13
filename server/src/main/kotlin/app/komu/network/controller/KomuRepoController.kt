@@ -76,8 +76,9 @@ object KomuRepoController {
             runCatching {
                 runBlocking { fetchStore(validatedUrl) }
             }.getOrElse { error ->
-                logger.warn(error) {
-                    "Failed to validate extension store (host=${ExtensionStoreEgress.sanitizedHostForLog(validatedUrl)})"
+                logger.warn {
+                    "Failed to validate extension store (host=${ExtensionStoreEgress.sanitizedHostForLog(validatedUrl)}, " +
+                        "reason=${ExtensionStoreEgress.sanitizedErrorSummary(error)})"
                 }
                 return AddRepoOutcome(HttpStatus.BAD_GATEWAY, error = "extension store unavailable")
             }

@@ -8,7 +8,6 @@ package suwayomi.tachidesk.manga.impl.extension
 
 import app.komu.covers.CoverEgress
 import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.CacheControl
@@ -260,10 +259,10 @@ class ExtensionStoreEgress(
             val guard = Guard(referenceClient.dns)
             val socketFactory = DirectGuardedSocketFactory(guard)
             // Build a dedicated clean client rather than deriving from referenceClient:
-            // never inherit arbitrary caller interceptors or system SOCKS proxies, while
-            // preserving cookie storage, User-Agent, and cookie-only Cloudflare clearance
-            // (response-body fallback stays disabled so payload bytes always traverse the
-            // guarded direct socket).
+            // never inherit CloudflareInterceptor/FlareSolverr (an external solver runs DNS and
+            // redirects outside Guard), arbitrary caller interceptors, or system SOCKS proxies.
+            // Local cookie storage and User-Agent are preserved so already-solved clearance cookies
+            // continue to work without delegating store URLs outside this egress boundary.
             val connectTimeoutMs =
                 referenceClient.connectTimeoutMillis
                     .toLong()
@@ -297,10 +296,6 @@ class ExtensionStoreEgress(
                 .filterIsInstance<UserAgentInterceptor>()
                 .firstOrNull()
                 ?.let(guardedClientBuilder::addInterceptor)
-            referenceClient.interceptors
-                .filterIsInstance<CloudflareInterceptor>()
-                .firstOrNull()
-                ?.let { guardedClientBuilder.addInterceptor(it.copyWithoutResponseFallback()) }
             val guardedClient = guardedClientBuilder.build()
 
             val request: Request = GET(current, cache = CacheControl.FORCE_NETWORK)
@@ -466,6 +461,16 @@ class ExtensionStoreEgress(
                 host.endsWith(".localhost") ||
                 host.endsWith(".local") ||
                 host.endsWith(".internal")
+
+        /**
+         * Returns a log-safe error summary that never emits untrusted payload snippets,
+         * query strings, or embedded URLs from decoder or HTTP exceptions.
+         */
+        fun sanitizedErrorSummary(error: Throwable): String =
+            when (error) {
+                is ExtensionStoreEgressRefused -> "${error::class.simpleName}: ${error.message ?: "refused"}"
+                else -> error::class.simpleName ?: "Exception"
+            }
 
         /** Redacts userinfo, path, query, and fragment for safe diagnostic logs. */
         fun sanitizedHostForLog(rawUrl: String?): String {
