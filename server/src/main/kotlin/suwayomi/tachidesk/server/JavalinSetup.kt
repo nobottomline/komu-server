@@ -11,6 +11,7 @@ import app.komu.covers.KomuCoverController
 import app.komu.network.controller.KomuRepoController
 import app.komu.security.EmbeddedCapabilityHandler
 import app.komu.security.EmbeddedSessionCapability
+import app.komu.sources.KomuSourcesController
 import gg.jte.ContentType
 import gg.jte.TemplateEngine
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -169,6 +170,7 @@ object JavalinSetup {
                             MangaAPI.defineEndpoints()
                             KomuRepoController.register()
                             KomuCoverController.register()
+                            KomuSourcesController.register()
                         }
 
                         OpdsAPI.defineEndpoints()

@@ -34,6 +34,7 @@ import suwayomi.tachidesk.manga.impl.Chapter.modifyChaptersMetas
 import suwayomi.tachidesk.manga.impl.Manga
 import suwayomi.tachidesk.manga.impl.Manga.clearThumbnail
 import suwayomi.tachidesk.manga.impl.Manga.modifyMangasMetas
+import suwayomi.tachidesk.manga.impl.Manga.supersedeThumbnail
 import suwayomi.tachidesk.manga.impl.backup.BackupFlags
 import suwayomi.tachidesk.manga.impl.backup.proto.SyncRestoreMode
 import suwayomi.tachidesk.manga.impl.backup.proto.models.BackupChapter
@@ -325,9 +326,13 @@ object BackupMangaHandler {
                         dbMangaId
                     }
 
-                // delete thumbnail only when the manga is new (id reuse) or its cover url changed
-                if (coverChanged) {
+                // delete thumbnail only when the manga is new (id reuse); a changed cover url
+                // (Komu, upstream #2417) only makes the cached cover stale, so it is kept until
+                // the new one has been fetched
+                if (dbManga == null) {
                     clearThumbnail(mangaId)
+                } else if (coverChanged) {
+                    supersedeThumbnail(mangaId)
                 }
 
                 if (flags.includeClientData && manga.meta.isNotEmpty()) {

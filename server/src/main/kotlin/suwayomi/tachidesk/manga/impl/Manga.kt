@@ -45,6 +45,7 @@ import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.statements.BatchUpdateStatement
 import org.jetbrains.exposed.v1.core.statements.StatementInterceptor
 import org.jetbrains.exposed.v1.jdbc.batchInsert
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.statements.toExecutable
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
@@ -269,6 +270,14 @@ object Manga {
             val canUpdateTitle =
                 hasChangedTitle &&
                     updateMangaDownloadDir(mangaId, currentTitle, sourceName, remoteTitle)
+            // The stored URL, not the caller's snapshot: another refresh may have written it since.
+            val storedThumbnailUrl =
+                MangaTable
+                    .select(MangaTable.thumbnail_url)
+                    .where { MangaTable.id eq mangaId }
+                    .firstOrNull()
+                    ?.get(MangaTable.thumbnail_url)
+            val thumbnailUrlChanged = !sManga.thumbnail_url.isNullOrEmpty() && sManga.thumbnail_url != storedThumbnailUrl
 
             MangaTable.update({ MangaTable.id eq mangaEntry[MangaTable.id] }) {
                 if (canUpdateTitle) {
@@ -282,10 +291,13 @@ object Manga {
                     ?: mangaEntry[MangaTable.description]
                 it[MangaTable.genre] = sManga.genre ?: mangaEntry[MangaTable.genre]
                 it[MangaTable.status] = sManga.status
-                if (!sManga.thumbnail_url.isNullOrEmpty()) {
+                // Komu (upstream #2417 under ADR-0084): the cached cover is
+                // never deleted here. A new URL makes it stale and it is
+                // replaced on its next request once the new image has been
+                // fetched; an unchanged or missing URL leaves it as it is.
+                if (thumbnailUrlChanged) {
                     it[MangaTable.thumbnail_url] = sManga.thumbnail_url
                     it[MangaTable.thumbnailUrlLastFetched] = Instant.now().epochSecond
-                    clearThumbnail(mangaId)
                 }
 
                 it[MangaTable.realUrl] = realUrl
@@ -295,6 +307,7 @@ object Manga {
                 it[MangaTable.updateStrategy] = sManga.update_strategy.name
                 it[MangaTable.memo] = sManga.memo
             }
+            if (thumbnailUrlChanged) supersedeThumbnail(mangaId)
         }
     }
 
@@ -468,7 +481,17 @@ object Manga {
         // Komu (ADR-0084): captured before the cover URL is read, so a refresh
         // that overtakes this fetch keeps it from writing the cache.
         generation: CoverPublicationGate.Generation = FullSizeCovers.publication.generation(mangaId),
-    ): Pair<InputStream, String> {
+    ): Pair<InputStream, String> = fetchMangaThumbnailCover(mangaId, generation).served
+
+    /**
+     * Komu: [fetchMangaThumbnail] with the staleness of the copy it served
+     * (`CoverCacheWriter.Cover.staleModified`), so the library download
+     * that promotes a stale temporary copy keeps it stale.
+     */
+    suspend fun fetchMangaThumbnailCover(
+        mangaId: Int,
+        generation: CoverPublicationGate.Generation = FullSizeCovers.publication.generation(mangaId),
+    ): CoverCacheWriter.Cover {
         val cacheSaveDir = applicationDirs.tempThumbnailCacheRoot
 
         val mangaEntry = transaction { MangaTable.selectAll().where { MangaTable.id eq mangaId }.first() }
@@ -476,7 +499,13 @@ object Manga {
 
         return when (val source = getSourceOrStub(sourceId)) {
             is HttpSource -> {
-                CoverCacheWriter.cachedOrFetched(FullSizeCovers.publication, mangaId, generation, cacheSaveDir) {
+                CoverCacheWriter.cachedOrFetched(
+                    FullSizeCovers.publication,
+                    mangaId,
+                    generation,
+                    cacheSaveDir,
+                    staleBefore = thumbnailStaleBefore(mangaEntry),
+                ) {
                     fetchHttpSourceMangaThumbnail(source, mangaEntry)
                 }
             }
@@ -494,18 +523,21 @@ object Manga {
                 val contentType =
                     ImageUtil.findImageType { imageFile.inputStream() }?.mime
                         ?: "image/jpeg"
-                imageFile.inputStream() to contentType
+                CoverCacheWriter.Cover(imageFile.inputStream(), contentType)
             }
 
+            // Komu: a current cached cover of an uninstalled source is served
+            // without a request. A stale one (a restored backup brought a new
+            // URL) is refreshed like any other and kept when that fails.
             is StubSource -> {
-                CoverCacheWriter.cachedOrFetched(FullSizeCovers.publication, mangaId, generation, cacheSaveDir) {
-                    val thumbnailUrl =
-                        mangaEntry[MangaTable.thumbnail_url]
-                            ?: throw NullPointerException("No thumbnail found")
-                    network.client
-                        .newCall(
-                            GET(thumbnailUrl, cache = CacheControl.FORCE_NETWORK),
-                        ).await()
+                CoverCacheWriter.cachedOrFetched(
+                    FullSizeCovers.publication,
+                    mangaId,
+                    generation,
+                    cacheSaveDir,
+                    staleBefore = thumbnailStaleBefore(mangaEntry),
+                ) {
+                    fetchStubSourceMangaThumbnail(mangaEntry)
                 }
             }
 
@@ -522,10 +554,74 @@ object Manga {
             // Komu (ADR-0084 Review 3): the cached library cover or, when it is
             // missing, the downloaded bytes, which answer this request even
             // when a refresh kept them out of the cache (no second lookup).
-            return ThumbnailDownloadHelper.getOrDownloadImage(mangaId)
+            // A stale cover is refreshed first and kept when that fails.
+            return ThumbnailDownloadHelper.getOrDownloadImage(mangaId, thumbnailStaleBefore(mangaEntry))
         }
 
         return fetchMangaThumbnail(mangaId)
+    }
+
+    /**
+     * Komu (upstream #2417): a cached cover written before this instant
+     * (epoch milliseconds) predates the manga's current cover URL.
+     */
+    private fun thumbnailStaleBefore(mangaEntry: ResultRow): Long = mangaEntry[MangaTable.thumbnailUrlLastFetched] * 1000
+
+    /**
+     * Upstream's cache-miss fetch for a source whose extension is not
+     * installed: the stored URL with the shared client, no source headers.
+     */
+    private suspend fun fetchStubSourceMangaThumbnail(mangaEntry: ResultRow): Response {
+        val thumbnailUrl =
+            mangaEntry[MangaTable.thumbnail_url]
+                ?: throw NullPointerException("No thumbnail found")
+        return network.client
+            .newCall(
+                GET(thumbnailUrl, cache = CacheControl.FORCE_NETWORK),
+            ).await()
+    }
+
+    /**
+     * Komu (upstream #2417): the source's answer for the manga's cover, to
+     * refresh a stale cached copy: the installed source's request, or for
+     * an uninstalled extension the same request as a cache miss. `null`
+     * for a local manga, whose cover is never cached.
+     */
+    suspend fun fetchSourceThumbnailResponse(mangaId: Int): Response? {
+        val mangaEntry = transaction { MangaTable.selectAll().where { MangaTable.id eq mangaId }.first() }
+        return when (val source = getSourceOrStub(mangaEntry[MangaTable.sourceReference])) {
+            is HttpSource -> fetchHttpSourceMangaThumbnail(source, mangaEntry)
+            is StubSource -> fetchStubSourceMangaThumbnail(mangaEntry)
+            else -> null
+        }
+    }
+
+    /**
+     * Komu (upstream #2417 under ADR-0084): the cover URL changed. Nothing
+     * is deleted, the cached cover stays until its replacement has been
+     * fetched. Under the gate, the generation moves on, so a verification
+     * or fetch that read the previous URL cannot publish over it, and both
+     * cached copies are marked stale (`CoverCacheWriter.markStale`), so
+     * they are refreshed even when written in the same second as the
+     * change. The refresh backoff of the previous URL is dropped: the new
+     * one is tried at once. Inside a transaction all of it runs again after
+     * commit, when the new URL becomes visible: a fetch that read the old
+     * URL and published in between leaves a stale file, never a current one.
+     */
+    fun supersedeThumbnail(mangaId: Int) {
+        val supersede = {
+            FullSizeCovers.invalidate(mangaId) {
+                CoverCacheWriter.markStale(FullSizeCovers.publication, mangaId, applicationDirs.tempThumbnailCacheRoot)
+                CoverCacheWriter.markStale(FullSizeCovers.publication, mangaId, applicationDirs.thumbnailDownloadsRoot)
+            }
+            CoverCacheWriter.refreshBackoff.succeeded(mangaId)
+        }
+        supersede()
+        TransactionManager.currentOrNull()?.registerInterceptor(
+            object : StatementInterceptor {
+                override fun afterCommit(transaction: Transaction) = supersede()
+            },
+        )
     }
 
     fun clearThumbnail(mangaId: Int) {

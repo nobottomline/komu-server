@@ -48,7 +48,8 @@ class CoverCacheWriterArchitectureTest {
         assertTrue("CoverCacheWriter" in provider && "saveImage(" !in provider)
         val service = File(sources, "app/komu/covers/FullSizeCoverService.kt").readText()
         // Publication replaces files only inside the gate.
-        assertTrue(Regex("""publishIfCurrent\([^)]*\)\s*\{\s*for \(existing in catalog\.cachedCovers""").containsMatchIn(service))
+        assertTrue(Regex("""publishIfCurrent\([^)]*\)\s*\{\s*for \(existing in currentCovers\(""").containsMatchIn(service))
+        assertTrue(Regex("""fun currentCovers\([^)]*\)[^=]*=\s*catalog\.cachedCovers\(""").containsMatchIn(service))
         assertEquals(1, Regex("""\breplace\(existing""").findAll(service).count())
     }
 }

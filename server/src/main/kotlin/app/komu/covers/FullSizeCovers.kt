@@ -118,7 +118,13 @@ internal class ServerCoverCatalog(
         val sourceId = row[MangaTable.sourceReference]
         if (sourceId == LocalSource.ID) return null
         val source = GetSource.getSourceOrNull(sourceId) as? HttpSource ?: return null
-        return CoverSubject(mangaId, sourceId, runCatching { source.baseUrl }.getOrNull(), thumbnailUrl)
+        return CoverSubject(
+            mangaId,
+            sourceId,
+            runCatching { source.baseUrl }.getOrNull(),
+            thumbnailUrl,
+            staleBefore = row[MangaTable.thumbnailUrlLastFetched] * 1000,
+        )
     }
 
     override fun cachedCovers(mangaId: Int): List<File> =

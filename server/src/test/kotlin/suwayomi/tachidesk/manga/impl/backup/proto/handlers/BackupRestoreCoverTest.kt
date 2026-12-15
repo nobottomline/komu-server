@@ -1,5 +1,10 @@
 package suwayomi.tachidesk.manga.impl.backup.proto.handlers
 
+import app.komu.covers.CoverCacheWriter
+import app.komu.covers.SyntheticCovers.art
+import app.komu.covers.SyntheticCovers.cropped
+import app.komu.covers.SyntheticCovers.jpeg
+import com.sun.net.httpserver.HttpServer
 import eu.kanade.tachiyomi.source.local.LocalSource
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.exposed.v1.core.eq
@@ -7,21 +12,25 @@ import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertAndGetId
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import suwayomi.tachidesk.manga.impl.Manga
 import suwayomi.tachidesk.manga.impl.backup.BackupFlags
 import suwayomi.tachidesk.manga.impl.backup.proto.ProtoBackupExport
 import suwayomi.tachidesk.manga.impl.backup.proto.ProtoBackupImport
-import suwayomi.tachidesk.manga.impl.backup.proto.models.Backup
 import suwayomi.tachidesk.manga.impl.backup.proto.SyncRestoreMode
+import suwayomi.tachidesk.manga.impl.backup.proto.models.Backup
 import suwayomi.tachidesk.manga.model.table.MangaTable
 import suwayomi.tachidesk.server.ApplicationDirs
 import suwayomi.tachidesk.test.ApplicationTest
 import uy.kohesive.injekt.injectLazy
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.util.UUID
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
@@ -82,7 +91,7 @@ class BackupRestoreCoverTest : ApplicationTest() {
         }
 
     @Test
-    fun `clears cached covers and bumps timestamp when thumbnail url changes`() =
+    fun `keeps cached covers as stale and bumps timestamp when thumbnail url changes`() =
         runBlocking {
             withFixture { fixture ->
                 val files = cachedCovers(fixture.mangaId)
@@ -98,10 +107,57 @@ class BackupRestoreCoverTest : ApplicationTest() {
 
                 restore(backup)
 
-                assertTrue(files.none { it.exists() }, "changed cover must invalidate cached files")
+                // Komu (upstream #2417): kept until the new cover has been fetched; the bumped
+                // timestamp makes them stale, so the next request refreshes them.
+                assertTrue(files.all { it.exists() }, "a changed cover url must not delete cached covers")
                 val row = stored(fixture.mangaId)
                 assertEquals(updatedThumbnailUrl, row[MangaTable.thumbnail_url])
                 assertTrue(row[MangaTable.thumbnailUrlLastFetched] > oldVersion)
+            }
+        }
+
+    @Test
+    fun `the next request after a changed cover url replaces the kept cover with the new one`() =
+        runBlocking {
+            val newCover = jpeg(cropped(art(seed = 41), 175, 238))
+            val server =
+                HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0).apply {
+                    createContext("/cover-updated.jpg") { exchange ->
+                        exchange.responseHeaders.add("Content-Type", "image/jpeg")
+                        exchange.sendResponseHeaders(200, newCover.size.toLong())
+                        exchange.responseBody.use { it.write(newCover) }
+                        exchange.close()
+                    }
+                    start()
+                }
+            val reachableUrl = "http://127.0.0.1:${server.address.port}/cover-updated.jpg"
+            try {
+                // An extension that is not installed (yet): the restore must still bring its new cover.
+                withFixture(sourceId = UNINSTALLED_SOURCE_ID) { fixture ->
+                    val files = cachedCovers(fixture.mangaId)
+                    val backup =
+                        export().let { exported ->
+                            exported.copy(
+                                backupManga =
+                                    exported.backupManga.map {
+                                        if (it.url == fixture.mangaUrl) it.copy(thumbnailUrl = reachableUrl) else it
+                                    },
+                            )
+                        }
+
+                    restore(backup)
+
+                    files.forEach {
+                        assertTrue(it.exists(), "${it.path} is kept until the new cover is fetched")
+                        assertEquals(CoverCacheWriter.STALE_MODIFIED, it.lastModified(), "${it.path} is superseded")
+                    }
+                    val (stream, _) = Manga.getMangaThumbnail(fixture.mangaId)
+                    assertArrayEquals(newCover, stream.use { it.readAllBytes() })
+                    assertArrayEquals(newCover, File(applicationDirs.thumbnailDownloadsRoot, "${fixture.mangaId}.jpg").readBytes())
+                    CoverCacheWriter.refreshBackoff.succeeded(fixture.mangaId)
+                }
+            } finally {
+                server.stop(0)
             }
         }
 
@@ -162,6 +218,7 @@ class BackupRestoreCoverTest : ApplicationTest() {
 
     private suspend fun withFixture(
         version: Long = 1L,
+        sourceId: Long = LocalSource.ID,
         block: suspend (Fixture) -> Unit,
     ) {
         val unique = UUID.randomUUID().toString()
@@ -172,7 +229,7 @@ class BackupRestoreCoverTest : ApplicationTest() {
                     .insertAndGetId {
                         it[url] = mangaUrl
                         it[title] = "Cover fixture $unique"
-                        it[sourceReference] = LocalSource.ID
+                        it[sourceReference] = sourceId
                         it[thumbnail_url] = originalThumbnailUrl
                         it[thumbnailUrlLastFetched] = oldVersion
                         it[inLibrary] = true
@@ -224,5 +281,9 @@ class BackupRestoreCoverTest : ApplicationTest() {
         val restoreId = UUID.randomUUID().toString()
         ProtoBackupImport.restoreLegacy(bytes.inputStream(), restoreId, flags, syncMode)
         assertEquals(ProtoBackupImport.BackupRestoreState.Success, ProtoBackupImport.getRestoreState(restoreId))
+    }
+
+    private companion object {
+        const val UNINSTALLED_SOURCE_ID = 7_310_000_000_000_002L
     }
 }

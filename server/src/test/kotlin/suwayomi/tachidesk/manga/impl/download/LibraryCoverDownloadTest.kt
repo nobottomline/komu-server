@@ -1,5 +1,6 @@
 package suwayomi.tachidesk.manga.impl.download
 
+import app.komu.covers.CoverCacheWriter
 import app.komu.covers.FullSizeCovers
 import app.komu.covers.SyntheticCovers.art
 import app.komu.covers.SyntheticCovers.cropped
@@ -109,7 +110,7 @@ class LibraryCoverDownloadTest : ApplicationTest() {
         val provider =
             ThumbnailFileProvider(mangaId) { id, _ ->
                 FullSizeCovers.invalidate(id) {}
-                coverA.inputStream() to "image/jpeg"
+                CoverCacheWriter.Cover(coverA.inputStream(), "image/jpeg")
             }
 
         assertFalse(runBlocking { provider.download().execute() }, "an overtaken download is not reported as cached")

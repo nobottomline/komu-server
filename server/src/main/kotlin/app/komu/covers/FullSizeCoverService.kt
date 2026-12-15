@@ -21,12 +21,17 @@ import java.io.File
 import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 
-/** A manga whose cover comes from an HTTP source thumbnail URL. */
+/**
+ * A manga whose cover comes from an HTTP source thumbnail URL. A cached
+ * cover written before [staleBefore] (epoch milliseconds, the manga's
+ * `thumbnailUrlLastFetched`) predates [thumbnailUrl] (upstream #2417).
+ */
 data class CoverSubject(
     val mangaId: Int,
     val sourceId: Long,
     val sourceBaseUrl: String?,
     val thumbnailUrl: String,
+    val staleBefore: Long = 0L,
 )
 
 /** The bytes (or failure) of one GET with the source's own client. */
@@ -202,7 +207,7 @@ class FullSizeCoverService(
             // A due recheck comes first: a rejected or exhausted cover is
             // looked at again through ordinary traffic once its time is up,
             // and a format mismatch as soon as the cached format changed.
-            isDue(verdict) || formatChanged(verdict, mangaId) -> {
+            isDue(verdict) || formatChanged(verdict, subject) -> {
                 scheduleOrPending(mangaId)
             }
 
@@ -290,7 +295,9 @@ class FullSizeCoverService(
         val subject = catalog.subject(mangaId) ?: return null
         val candidate = CoverOriginalRules.candidateFor(subject.thumbnailUrl, subject.sourceBaseUrl) ?: return null
         val existing = currentVerdict(subject.thumbnailUrl)
-        val cached = catalog.cachedCovers(mangaId)
+        // A stale cover shows the previous URL's picture: never the reference
+        // a candidate of the new URL is compared with, nor a format to match.
+        val cached = currentCovers(subject)
         val cachedTypes = typesOf(cached)
         if (existing != null &&
             existing.kind != CoverVerdictKind.ACCEPTED &&
@@ -449,7 +456,7 @@ class FullSizeCoverService(
         beforePublish(subject.mangaId)
         val published =
             publication.publishIfCurrent(subject.mangaId, generation) {
-                for (existing in catalog.cachedCovers(subject.mangaId)) replace(existing, bytes, subject.mangaId)
+                for (existing in currentCovers(subject)) replace(existing, bytes, subject.mangaId)
             }
         if (!published) logger.info { "Cover of manga ${subject.mangaId} changed during verification; not published" }
         return published
@@ -495,8 +502,17 @@ class FullSizeCoverService(
 
     private fun formatChanged(
         verdict: CoverVerdict,
-        mangaId: Int,
-    ): Boolean = verdict.kind == CoverVerdictKind.FORMAT_MISMATCH && formatChanged(verdict, typesOf(catalog.cachedCovers(mangaId)))
+        subject: CoverSubject,
+    ): Boolean = verdict.kind == CoverVerdictKind.FORMAT_MISMATCH && formatChanged(verdict, typesOf(currentCovers(subject)))
+
+    /**
+     * The cached covers of [subject] that show its current URL: a file
+     * written before [CoverSubject.staleBefore] (including one
+     * `CoverCacheWriter.markStale` dated to the epoch) is left out until its
+     * stale refresh replaces it.
+     */
+    private fun currentCovers(subject: CoverSubject): List<File> =
+        catalog.cachedCovers(subject.mangaId).filter { it.lastModified() >= subject.staleBefore }
 
     private fun typesOf(files: List<File>): Set<String> = files.mapNotNullTo(HashSet()) { typeOfName(it.name) }
 

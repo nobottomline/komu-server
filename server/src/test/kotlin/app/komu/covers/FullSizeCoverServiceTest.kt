@@ -570,6 +570,28 @@ class FullSizeCoverServiceTest {
         }
 
     @Test
+    fun `a stale cached cover is never the reference for a new cover URL`() =
+        runTest {
+            // The cache still shows the previous URL's picture: one copy superseded
+            // (dated to the epoch), the other written before the URL change.
+            val previousPicture = jpeg(cropped(art(seed = 99), 175, 238))
+            cacheThumbnail(previousPicture)
+            val urlChange = System.currentTimeMillis() - 60 * 60_000L
+            File(catalog.temp, "$mangaId.jpg").setLastModified(CoverCacheWriter.STALE_MODIFIED)
+            File(catalog.downloads, "$mangaId.jpg").setLastModified(urlChange - 1_000)
+            catalog.subject = catalog.subject!!.copy(staleBefore = urlChange)
+            http.responses[thumbnailUrl] = { CoverFetch(200, thumbnailBytes, "image/jpeg") }
+            http.responses[originalUrl] = { CoverFetch(200, originalBytes, "image/jpeg") }
+            val service = service(TestScope(StandardTestDispatcher(testScheduler)))
+
+            assertEquals(CoverVerdictKind.ACCEPTED, service.verify(mangaId)?.kind, "compared with the new URL's thumbnail")
+            assertEquals(listOf(thumbnailUrl, originalUrl), http.calls, "the reference is fetched, not read from the stale cache")
+            for (dir in listOf(catalog.temp, catalog.downloads)) {
+                assertArrayEquals(previousPicture, File(dir, "$mangaId.jpg").readBytes(), "a stale file is left to its refresh")
+            }
+        }
+
+    @Test
     fun `the queue is bounded and drops beyond its size`() =
         runTest {
             val scope = TestScope(StandardTestDispatcher(testScheduler))

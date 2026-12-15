@@ -107,7 +107,8 @@ object MangaList {
                             this[MangaTable.memo] = sManga.memo
                             if (!sManga.thumbnail_url.isNullOrEmpty() && manga[MangaTable.thumbnail_url] != sManga.thumbnail_url) {
                                 this[MangaTable.thumbnailUrlLastFetched] = Instant.now().epochSecond
-                                Manga.clearThumbnail(manga[MangaTable.id].value)
+                                // Komu (upstream #2417): stale, kept until its replacement is fetched.
+                                Manga.supersedeThumbnail(manga[MangaTable.id].value)
                             } else {
                                 this[MangaTable.thumbnailUrlLastFetched] =
                                     manga[MangaTable.thumbnailUrlLastFetched]
